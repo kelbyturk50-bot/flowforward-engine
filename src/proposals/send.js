@@ -26,7 +26,7 @@ const ACTIVE_STAGES_TO_STOP = ['responded', 'qualified', 'proposal', 'won', 'los
 const GENERIC_DOMAINS = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com', 'aol.com', 'live.com', 'msn.com', 'comcast.net', 'me.com', 'protonmail.com'];
 
 const gmail = require('./gmail');
-const { getSenderAddress, sameSenderAddress } = require('./sender');
+const { getSenderAddress, sameSenderAddress, listUnsubscribe } = require('./sender');
 
 // How mail goes out: the Gmail API (HTTPS) when Gmail is connected in Settings;
 // otherwise SMTP with an app password (only works on Railway Pro, which allows SMTP).
@@ -340,6 +340,7 @@ const OUTAGE_LABELS = new Set(['quota', 'server', 'network', 'smtp']);
 
 let beforeFollowupClaim = null;
 let beforeTransport = null;
+let beforePrepare = null;
 let failNextRelease = false;
 let failNextPostSend = false;
 
@@ -355,6 +356,11 @@ function _beforeFollowupClaim(fn) {
 function _beforeTransport(fn) {
   testOnly('_beforeTransport');
   beforeTransport = fn;
+}
+
+function _beforePrepare(fn) {
+  testOnly('_beforePrepare');
+  beforePrepare = fn;
 }
 
 function _failNextRelease() {
@@ -398,6 +404,7 @@ function _resetSendTestHooks() {
   testOnly('_resetSendTestHooks');
   beforeFollowupClaim = null;
   beforeTransport = null;
+  beforePrepare = null;
   failNextRelease = false;
   failNextPostSend = false;
   randomSource = null;
@@ -930,28 +937,32 @@ async function approveAndSend(proposalId, options = {}) {
   // The prototype link's 14 days start when it is first shared.
   try { await require('../prototypes/store').restartClock(p.prospect_id); } catch (err) { console.error('[prototype] clock restart failed:', err && err.code); }
   await attachPrototypeUrl(p);
-  const fromAddress = await getSenderAddress();
-  if (!fromAddress) {
-    throw Object.assign(new Error('No sending address. Connect Gmail in Settings.'), { status: 400 });
-  }
+  let fromAddress;
   let prepared;
   try {
-    // A render or MIME failure is a prepare failure: the draft goes back, nothing is sent.
+    // After the claim. A disconnect here puts the draft back; it does not
+    // stay 'sending'. A render or MIME failure does the same.
+    if (beforePrepare) await beforePrepare();
+    fromAddress = await getSenderAddress();
+    if (!fromAddress) {
+      throw Object.assign(new Error('No sending address. Connect Gmail in Settings.'), { status: 400 });
+    }
     const mail = {
       from: { name: SENDER.name, address: fromAddress },
       to: envelopeTo(p.to_name, toAddress),
       subject: p.subject.trim(),
       text: renderMessage(p, 'first'),
       textEncoding: OUTREACH_TEXT_ENCODING,
-      headers: { 'List-Unsubscribe': `<mailto:${fromAddress}?subject=unsubscribe>` },
+      headers: { 'List-Unsubscribe': listUnsubscribe(fromAddress) },
     };
     prepared = await prepareOutgoing(mail);
   } catch (err) {
-    const safe = publicSendFailure(err);
+    const missing = err && err.status === 400;
+    const safe = missing ? err.message : publicSendFailure(err);
     await pool.query(
       `UPDATE proposals SET status = 'draft', approved_at = NULL, send_attempt_key = NULL, error = $2 WHERE id = $1`,
       [p.id, safe]);
-    throw Object.assign(new Error(safe), { status: 502 });
+    throw Object.assign(new Error(safe), { status: missing ? 400 : 502 });
   }
   const gate = await recheckLead(p.prospect_id);
   let block = leadBlocksSend(gate);
@@ -1047,7 +1058,7 @@ async function logActivity(prospectId, type, body) {
 
 async function stopSequence(proposalId, reason, status = 'stopped', db = pool) {
   const { rows } = await db.query(
-    `UPDATE proposals SET status = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'draft') RETURNING *`,
+    `UPDATE proposals SET status = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'draft', 'manual_review') RETURNING *`,
     [proposalId, status, reason]);
   return rows[0] || null;
 }
@@ -1061,7 +1072,7 @@ async function stopLeadSequences(db, prospectId, reason) {
   if (leadStop) return leadStop(db, prospectId, reason);
   const { rows } = await db.query(
     `SELECT id, status FROM proposals
-      WHERE prospect_id = $1 AND status IN ('sent', 'draft', 'sending')
+      WHERE prospect_id = $1 AND status IN ('sent', 'draft', 'sending', 'manual_review')
       ORDER BY id
       FOR UPDATE`,
     [prospectId]
@@ -1617,7 +1628,7 @@ async function sendDueFollowupsLocked(deferProspectIds) {
           textEncoding: OUTREACH_TEXT_ENCODING,
           inReplyTo: p.message_id || undefined,
           references: p.message_id ? [p.message_id] : undefined,
-          headers: { 'List-Unsubscribe': `<mailto:${senderAddress}?subject=unsubscribe>` },
+          headers: { 'List-Unsubscribe': listUnsubscribe(senderAddress) },
         };
         const prepared = await prepareOutgoing(mail);
         const gate = await recheckLead(p.prospect_id);
@@ -1805,7 +1816,7 @@ async function applyOutcomeEffects(p, outcome, msg) {
     return;
   }
   const reason = kind === 'booked' ? 'Booked a call on Calendly' : 'They replied';
-  await pool.query(`UPDATE proposals SET status = 'replied', replied_at = $2, stop_reason = $3 WHERE id = $1 AND status = 'sent'`,
+  await pool.query(`UPDATE proposals SET status = 'replied', replied_at = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'manual_review')`,
     [p.id, msg.date || new Date(), reason]);
   await pool.query(
     `UPDATE prospects SET stage = CASE WHEN stage IN ('found', 'contacted') THEN 'responded' ELSE stage END,
@@ -1859,7 +1870,8 @@ async function inboxCandidates() {
   const { rows } = await pool.query(
     `SELECT pr.*, p.stage, p.archived_at, p.company, p.do_not_contact
        FROM proposals pr JOIN prospects p ON p.id = pr.prospect_id
-      WHERE pr.status = 'sent' AND pr.to_email IS NOT NULL`);
+      WHERE (pr.status = 'sent' OR (pr.status = 'manual_review' AND pr.stop_reason = 'Needs manual review: this follow-up was started from another mailbox'))
+        AND pr.to_email IS NOT NULL`);
   return rows;
 }
 
@@ -2154,7 +2166,7 @@ module.exports = {
   approveAndSend, sendDueFollowups, attachPrototypeUrl, withPrototype, checkInbox, inboxCandidates, conversationCandidates, applyInboxMessages, mailer, prepareOutgoing, senderTick, holdFollowups, followupsAfterInbox, stopSequence, classifyMessage, applyOutcome,
   missingRecipient, normalizeRecipient, storedRecipient, isPermanentFollowupError, isPermanentSmtpRecipient, classifyFollowupError, ARGUMENT_ATTEMPTS, claimFollowupAttempt,
   renderMessage, renderMessageHtml, addedLines, withBooking, fillPlaceholders, onepagerUrl, inSendWindow, sendReadiness, sentToday, mailMode, _setTransport,
-  _beforeFollowupClaim, _beforeTransport, _failNextRelease, _failNextPostSend, _resetSendTestHooks,
+  _beforeFollowupClaim, _beforeTransport, _beforePrepare, _failNextRelease, _failNextPostSend, _resetSendTestHooks,
   _setRandom, _setAlertHook, _setCredentialCheck, _setSendTxnGate, afterLeadLock,
   backoffDelayMs, backoffDelayMinutes, recheckLead, BACKOFF_CAP_MS,
   FOLLOWUP_BACKOFF_CAP_MS, FOLLOWUP_MAX_AGE_MS, RESEND_CONFIRM, STALE_MAILBOX_REASON,

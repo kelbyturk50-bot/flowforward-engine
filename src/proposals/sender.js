@@ -26,21 +26,43 @@ function sameSenderAddress(a, b) {
   return !!(left && right && left === right);
 }
 
-async function readOauthEmail() {
+async function readOauthRow() {
   const { rows } = await pool.query(
-    `SELECT value->>'email' AS email FROM app_settings WHERE key = 'gmail_oauth'`
+    `SELECT value FROM app_settings WHERE key = 'gmail_oauth'`
   );
-  return rows[0] ? rows[0].email : null;
+  return rows[0] ? rows[0].value : null;
+}
+
+// The address outreach used before this column existed: GMAIL_USER when that
+// is one address, otherwise the contact address in SENDER.email.
+function preF012Sender() {
+  const env = canonicalSenderAddress(process.env.GMAIL_USER);
+  if (env) return env;
+  return canonicalSenderAddress(require('./config').SENDER.email);
 }
 
 async function getSenderAddress() {
-  const oauth = canonicalSenderAddress(await readOauthEmail());
-  if (oauth) return oauth;
+  const saved = await readOauthRow();
+  // A connected row with a blank or invalid email is not the env fallback.
+  // The token belongs to that account, so a different From is refused.
+  if (saved && (saved.refresh_token || saved.email)) {
+    return canonicalSenderAddress(saved.email);
+  }
   return canonicalSenderAddress(process.env.GMAIL_USER);
+}
+
+// ?, &, and % would break out of the mailto or start a query. Encode only
+// those. @ stays so the address is still one addr-spec.
+function listUnsubscribe(address) {
+  const safe = String(address).replace(/[%?&]/g, (ch) =>
+    '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+  return `<mailto:${safe}?subject=unsubscribe>`;
 }
 
 module.exports = {
   canonicalSenderAddress,
   sameSenderAddress,
   getSenderAddress,
+  preF012Sender,
+  listUnsubscribe,
 };
