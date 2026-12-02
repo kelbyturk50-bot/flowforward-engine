@@ -45,7 +45,7 @@ const MAIN_DETAIL_KEYS = [
   'last_viewed_at', 'lead_email', 'message_id', 'model', 'next_retry_at', 'onepager',
   'onepager_url', 'output_tokens', 'phone', 'preview', 'prospect_id', 'prototype',
   'prototype_url', 'rating', 'replied_at', 'research', 'review_count', 'reviewed_at',
-  'searches', 'send_attempt_key', 'send_attempted_at', 'sent_at', 'slug', 'stage',
+  'searches', 'send_attempt_key', 'send_attempted_at', 'sender_email', 'sent_at', 'slug', 'stage',
   'status', 'stop_reason', 'subject', 'thread_id', 'to_email', 'to_name', 'updated_at',
   'version', 'versions', 'views', 'website',
 ];

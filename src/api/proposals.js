@@ -121,7 +121,7 @@ router.get('/summary', async (req, res) => {
       config: {
         model: cfg.MODEL, nightly_count: cfg.NIGHTLY_COUNT, auto_draft: cfg.AUTO_DRAFT, tiers: cfg.TIERS, excluded: cfg.EXCLUDED_INDUSTRIES, cron: cfg.CRON,
         followup_days: cfg.FOLLOWUP_DAYS, web_search: cfg.WEB_SEARCH, reviews: cfg.FETCH_REVIEWS,
-        sender: { name: cfg.SENDER.name, email: cfg.SENDER.email, calendly: cfg.SENDER.calendly, address: cfg.SENDER.address },
+        sender: { name: cfg.SENDER.name, email: await require('../proposals/sender').getSenderAddress(), calendly: cfg.SENDER.calendly, address: cfg.SENDER.address },
       },
     });
   } catch (err) { fail(res, err); }

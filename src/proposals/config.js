@@ -10,6 +10,8 @@ const SENDER = {
   name:      process.env.SENDER_NAME     || 'Kelby Turk',
   title:     process.env.SENDER_TITLE    || 'Process Engineer & Founder',
   company:   process.env.SENDER_COMPANY  || 'FlowForward',
+  // Public contact line on one-pagers, prototypes, and draft prompts.
+  // Not the From address. Sending uses getSenderAddress() in sender.js.
   email:     process.env.GMAIL_USER      || 'flowforward50@gmail.com',
   phone:     process.env.SENDER_PHONE    || '',
   calendly:  process.env.CALENDLY_URL    || 'https://calendly.com/flowforward50',

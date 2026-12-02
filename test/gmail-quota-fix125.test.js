@@ -121,11 +121,11 @@ async function insertDueFollowup(tag, toEmail) {
   });
   const { rows } = await pool.query(
     `INSERT INTO proposals (prospect_id, version, status, slug, to_email, subject, body, followup1, followup2,
-                            sent_at, followup1_due_at, followup2_due_at, message_id, thread_id)
+                            sent_at, followup1_due_at, followup2_due_at, message_id, thread_id, sender_email)
      VALUES ($1, 1, 'sent', $2, $3, 'idea', 'Hi', 'Follow up one', 'Follow up two',
              NOW() - INTERVAL '5 days', NOW() - INTERVAL '2 days', NOW() + INTERVAL '5 days',
-             $4, $5) RETURNING *`,
-    [p.id, `test-fix125-${tag}-${Date.now()}`, email, `<msg-${tag}@test>`, `thread-${tag}`]
+             $4, $5, $6) RETURNING *`,
+    [p.id, `test-fix125-${tag}-${Date.now()}`, email, `<msg-${tag}@test>`, `thread-${tag}`, await require('../src/proposals/sender').getSenderAddress()]
   );
   return { prospect: p, proposal: rows[0], email };
 }

@@ -11,7 +11,8 @@ const crypto = require('crypto');
 const axios  = require('axios');
 const MailComposer = require('nodemailer/lib/mail-composer');
 const pool   = require('../db/client');
-const { PUBLIC_BASE_URL, SENDER } = require('./config');
+const { PUBLIC_BASE_URL } = require('./config');
+const { getSenderAddress } = require('./sender');
 
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
@@ -58,9 +59,12 @@ async function authUrl(returnTo) {
     access_type: 'offline',
     prompt: 'consent',            // always return a refresh token
     include_granted_scopes: 'true',
-    login_hint: SENDER.email,
     state,
   });
+  // Hint the mailbox we would send from. With no OAuth row that is GMAIL_USER.
+  // With neither, omit the hint rather than naming a built-in address.
+  const hint = await getSenderAddress();
+  if (hint) q.set('login_hint', hint);
   return `https://accounts.google.com/o/oauth2/v2/auth?${q}`;
 }
 
@@ -179,11 +183,13 @@ function wrapGmailError(err) {
 // Settings, the token refresh, and the MIME build happen here. send() posts
 // the payload that was already built. It does not await anything before that POST.
 async function prepareDelivery(mail) {
-  const saved = await getSetting('gmail_oauth');
   // Tests that swap the Gmail API (_setApiForTests) get the same prepare and
   // send shape without a token refresh or a network call.
   const token = apiOverride ? null : await module.exports.accessToken({ force: true });
-  const fromAddr = saved?.email || SENDER.email;
+  const fromAddr = await getSenderAddress();
+  if (!fromAddr) {
+    throw Object.assign(new Error('No sending address. Connect Gmail in Settings.'), { status: 503, setup: true });
+  }
   const from = mail && typeof mail.from === 'object' ? { ...mail.from, address: fromAddr } : fromAddr;
   const raw = await new MailComposer({ ...mail, from, threadId: undefined }).compile().build();
   const payload = { raw: toBase64Url(raw), ...(mail && mail.threadId ? { threadId: mail.threadId } : {}) };
@@ -440,7 +446,7 @@ function isAutoReply(headers) {
 /** Newest Sent page since a date, newest-first, matching main's one-page sent check. */
 async function scanSent(since, budget = readBudget()) {
   const after = Math.floor(new Date(since).getTime() / 1000);
-  const fromEmail = (await getSetting('gmail_oauth'))?.email || SENDER.email;
+  const fromEmail = (await getSenderAddress()) || '';
   const listed = await listWindow(`in:sent after:${after}`, budget, SENT_WINDOW, { onePage: true });
   const read = await readWindow(listed.ids, 'sent', budget, (m) => {
     const h = m.payload?.headers;

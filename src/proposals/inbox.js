@@ -14,6 +14,7 @@ const { isArchivedLead } = require('../db/pest-archive');
 const { isPestCompanyName } = require('../scoring/industry');
 
 const { canonicalizeRecipient } = require('./recipient');
+const { getSenderAddress } = require('./sender');
 const send  = () => require('./send');   // lazy: send.js requires this file too
 const draft = () => require('./draft');
 
@@ -59,10 +60,11 @@ async function insertMessage(db, { prospectId, proposalId, direction, msg, to })
  */
 async function recordInbound(p, kind, msg) {
   if (isArchivedLead(p) || isPestCompanyName(p.company || '')) return null;
+  const toAddress = await getSenderAddress();
   const item = await withClient('inbox', async (db) => {
     await db.query('BEGIN');
     try {
-      const m = await insertMessage(db, { prospectId: p.prospect_id, proposalId: p.id, direction: 'in', msg, to: cfg.SENDER.email });
+      const m = await insertMessage(db, { prospectId: p.prospect_id, proposalId: p.id, direction: 'in', msg, to: toAddress });
       if (!m) { await db.query('ROLLBACK'); return null; }
       let fields;
       if (kind === 'bounced') {
@@ -365,6 +367,8 @@ async function sendReply(id) {
   if (!canonicalTo.ok || canonicalTo.value !== String(item.reply_to || '')) throw httpError('Add a valid "To" address.', 400);
   const s = send();
   if (!(await s.mailMode())) throw httpError('Email is not set up. Go to Settings and click Connect Gmail.', 400);
+  const fromAddress = await getSenderAddress();
+  if (!fromAddress) throw httpError('No sending address. Connect Gmail in Settings.', 400);
 
   const claim = await pool.query(`UPDATE inbox_items SET status = 'sending' WHERE id = $1 AND status = 'ready' RETURNING id`, [id]);
   if (!claim.rows.length) throw httpError('Already sending.', 409);
@@ -373,7 +377,7 @@ async function sendReply(id) {
   let prepared;
   try {
     const mail = {
-      from: { name: cfg.SENDER.name, address: cfg.SENDER.email },
+      from: { name: cfg.SENDER.name, address: fromAddress },
       to: { address: canonicalTo.value },
       subject,
       text: body,
@@ -410,7 +414,7 @@ async function sendReply(id) {
   const out = await insertMessage(pool, {
     prospectId: item.prospect_id, proposalId: item.proposal_id, direction: 'out', to: item.reply_to,
     msg: { id: info.id || null, key: info.id ? null : `out:${crypto.randomUUID()}`, threadId: info.threadId || item.thread_id,
-      messageIdHeader: info.messageId || null, from: cfg.SENDER.email, subject, text: body, date: new Date() },
+      messageIdHeader: info.messageId || null, from: fromAddress, subject, text: body, date: new Date() },
   });
   await pool.query(`UPDATE inbox_items SET status = 'sent', sent_at = NOW(), sent_message_id = $2, error = NULL, reviewed_at = COALESCE(reviewed_at, NOW()) WHERE id = $1`,
     [id, out?.id || null]);

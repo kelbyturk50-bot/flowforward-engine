@@ -275,7 +275,7 @@ function Detail({ id, bump, openLead, onBack, onMoved }) {
 
       {['sent', 'handled', 'discarded'].includes(it.status) && (
         <div className="inbox-done">
-          <p>{it.status === 'sent' ? `Replied ${timeAgo(it.sent_at)} from flowforward50@gmail.com, in the same thread.` : (it.handled_note || (it.status === 'discarded' ? 'Draft discarded.' : 'Handled.'))}</p>
+          <p>{it.status === 'sent' ? `Replied ${timeAgo(it.sent_at)} in the same thread.` : (it.handled_note || (it.status === 'discarded' ? 'Draft discarded.' : 'Handled.'))}</p>
           {it.status !== 'sent' && <button type="button" className="btn btn-quiet btn-sm" disabled={!!busy} onClick={() => act('reopen', () => api.reopenInboxItem(it.id), 'Moved back.')}>Reopen</button>}
         </div>
       )}

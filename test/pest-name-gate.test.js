@@ -665,13 +665,14 @@ describe('pest company-name gate', { concurrency: false }, () => {
     });
 
     async function insertProposal(prospectId, slug, status, extra = {}) {
+      const sender = status === 'sent' ? await require('../src/proposals/sender').getSenderAddress() : null;
       const { rows } = await pool.query(
         `INSERT INTO proposals (
            prospect_id, version, status, slug, to_email, to_name, subject, body, followup1, followup2,
-           sent_at, followup1_due_at, message_id
+           sent_at, followup1_due_at, message_id, sender_email
          ) VALUES (
            $1, 1, $2, $3, $4, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.', 'Last note.',
-           $5, $6, $7
+           $5, $6, $7, $8
          ) RETURNING id`,
         [
           prospectId,
@@ -681,6 +682,7 @@ describe('pest company-name gate', { concurrency: false }, () => {
           extra.sent_at || null,
           extra.followup1_due_at || null,
           extra.message_id || null,
+          sender,
         ]
       );
       return rows[0].id;
@@ -862,12 +864,12 @@ describe('pest company-name gate', { concurrency: false }, () => {
       const { rows } = await pool.query(
         `INSERT INTO proposals (
            prospect_id, version, status, slug, to_email, to_name, subject, body, followup1, followup2,
-           sent_at, followup1_due_at, message_id
+           sent_at, followup1_due_at, message_id, sender_email
          ) VALUES (
            $1, 1, 'sent', $2, $3, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.', 'Last note.',
-           $4, $5, $6
+           $4, $5, $6, $7
          ) RETURNING id`,
-        [lead.id, slug, email, normalSentAt, due, `<ok-${i}@localhost>`]
+        [lead.id, slug, email, normalSentAt, due, `<ok-${i}@localhost>`, await require('../src/proposals/sender').getSenderAddress()]
       );
       normalIds.push(rows[0].id);
     }
@@ -1662,12 +1664,12 @@ describe('pest company-name gate', { concurrency: false }, () => {
       await pool.query(
         `INSERT INTO proposals (
            prospect_id, version, status, slug, to_email, to_name, subject, body, followup1, followup2,
-           sent_at, followup1_due_at, message_id
+           sent_at, followup1_due_at, message_id, sender_email
          ) VALUES (
            $1, 1, 'sent', $2, $3, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.', 'Last note.',
-           $4, $5, $6
+           $4, $5, $6, $7
          )`,
-        [lead.id, slug, email, normalSentAt, due, `<brand-ok-${i}@localhost>`]
+        [lead.id, slug, email, normalSentAt, due, `<brand-ok-${i}@localhost>`, await require('../src/proposals/sender').getSenderAddress()]
       );
     }
 

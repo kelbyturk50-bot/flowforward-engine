@@ -294,6 +294,56 @@ CREATE TABLE IF NOT EXISTS app_settings (
 -- Gmail API sending: thread id of the first email so follow-ups land in the same thread
 ALTER TABLE proposals ADD COLUMN IF NOT EXISTS thread_id TEXT;
 
+-- Mailbox that sent the intro. Follow-ups compare it to the connected OAuth
+-- address. A blank is unknown. This boot does not copy the live OAuth address
+-- onto a row sent before that connection: that address may already be a new
+-- mailbox, and stamping it would hide a thread the new mailbox does not own.
+-- A row sent while this connection was already active, with no recorded
+-- mailbox, is filled with that connection's address. A second boot matches
+-- nothing: a stored address is left alone, and a NULL that did not qualify
+-- stays NULL.
+ALTER TABLE proposals ADD COLUMN IF NOT EXISTS sender_email TEXT;
+
+UPDATE proposals
+   SET sender_email = NULL
+ WHERE sender_email IS NOT NULL
+   AND btrim(sender_email) = '';
+
+DO $ff_sender_email$
+DECLARE
+  oauth_email text;
+  raw_at text;
+  oauth_at timestamptz;
+BEGIN
+  SELECT NULLIF(btrim(value->>'email'), ''),
+         NULLIF(btrim(value->>'connected_at'), '')
+    INTO oauth_email, raw_at
+    FROM app_settings
+   WHERE key = 'gmail_oauth';
+
+  IF oauth_email IS NULL OR raw_at IS NULL THEN
+    RETURN;
+  END IF;
+
+  oauth_email := lower(oauth_email);
+  IF oauth_email !~ $re$^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,}$re$ THEN
+    RETURN;
+  END IF;
+
+  BEGIN
+    oauth_at := raw_at::timestamptz;
+  EXCEPTION WHEN others THEN
+    RETURN;
+  END;
+
+  UPDATE proposals
+     SET sender_email = oauth_email
+   WHERE sender_email IS NULL
+     AND sent_at IS NOT NULL
+     AND sent_at >= oauth_at;
+END
+$ff_sender_email$;
+
 -- Background drafting jobs (single-lead drafts and rewrites) so the CRM doesn't
 -- have to wait on a long request. reviewed_at marks a draft as opened in the CRM.
 CREATE TABLE IF NOT EXISTS proposal_jobs (

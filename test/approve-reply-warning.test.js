@@ -60,13 +60,14 @@ async function insertProposal(prospectId, fields = {}) {
   n += 1;
   const status = fields.status || 'draft';
   const slug = `approve-reply-${prospectId}-${n}`;
+  const senderEmail = status === 'draft' ? null : await require('../src/proposals/sender').getSenderAddress();
   const { rows } = await pool.query(
     `INSERT INTO proposals (
        prospect_id, version, status, slug, to_email, to_name, subject, body, followup1, followup2,
-       stop_reason
+       stop_reason, sender_email
      ) VALUES (
        $1, $2, $3, $4, $5, 'Dana', $6, $7, 'Checking back.', 'Last note.',
-       $8
+       $8, $9
      ) RETURNING id, status, replied_at, subject`,
     [
       prospectId,
@@ -77,6 +78,7 @@ async function insertProposal(prospectId, fields = {}) {
       fields.subject || 'A note',
       fields.body || 'Hello from the draft.',
       fields.stopReason === undefined ? null : fields.stopReason,
+      senderEmail,
     ]
   );
   return rows[0];

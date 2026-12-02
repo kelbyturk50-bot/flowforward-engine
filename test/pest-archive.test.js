@@ -881,15 +881,16 @@ describe('pest-name archive', { concurrency: false }, () => {
       [heldIds]
     );
     async function dueProposal(prospectId, slug, sentSql) {
+      const sender = await require('../src/proposals/sender').getSenderAddress();
       await pool.query(
         `INSERT INTO proposals (
            prospect_id, version, status, slug, to_email, to_name, subject, body, followup1,
-           sent_at, followup1_due_at
+           sent_at, followup1_due_at, sender_email
          ) VALUES (
            $1, 1, 'sent', $2, $3, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.',
-           ${sentSql}, NOW() - INTERVAL '1 hour'
+           ${sentSql}, NOW() - INTERVAL '1 hour', $4
          )`,
-        [prospectId, slug, `test+${slug}@example.com`]
+        [prospectId, slug, `test+${slug}@example.com`, sender]
       );
     }
     await dueProposal(keeper.id, 'follow-keeper', "NOW() - INTERVAL '1 day'");
@@ -1395,15 +1396,16 @@ describe('pest-name archive', { concurrency: false }, () => {
       [archived.id, PEST_ARCHIVE_REASON, runId]
     );
     async function dueSent(prospectId, slug, email) {
+      const sender = await require('../src/proposals/sender').getSenderAddress();
       const { rows } = await pool.query(
         `INSERT INTO proposals (
            prospect_id, version, status, slug, to_email, to_name, subject, body, followup1,
-           sent_at, followup1_due_at, message_id
+           sent_at, followup1_due_at, message_id, sender_email
          ) VALUES (
            $1, 1, 'sent', $2, $3, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.',
-           NOW() - INTERVAL '4 days', NOW() - INTERVAL '1 hour', $4
+           NOW() - INTERVAL '4 days', NOW() - INTERVAL '1 hour', $4, $5
          ) RETURNING id`,
-        [prospectId, slug, email, `<${slug}@localhost>`]
+        [prospectId, slug, email, `<${slug}@localhost>`, sender]
       );
       return rows[0].id;
     }
