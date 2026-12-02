@@ -294,6 +294,55 @@ CREATE TABLE IF NOT EXISTS app_settings (
 -- Gmail API sending: thread id of the first email so follow-ups land in the same thread
 ALTER TABLE proposals ADD COLUMN IF NOT EXISTS thread_id TEXT;
 
+-- Mailbox that sent the intro. The column is additive. The fill runs once,
+-- in the same transaction that inserts app_settings key sender_email_backfill_v1.
+-- On that boot only, a non-draft row that has been sent and still has no
+-- sender_email is set to the current OAuth email when that email equals
+-- ff.pre_sender (GMAIL_USER, else SENDER.email). connected_at is not consulted.
+-- A different OAuth email leaves the row NULL. Later boots see the marker,
+-- fill nothing, and do not rewrite a stored address. A blank is cleared to
+-- NULL and is not filled again.
+ALTER TABLE proposals ADD COLUMN IF NOT EXISTS sender_email TEXT;
+
+DO $ff_sender_email$
+DECLARE
+  oauth_email text;
+  pre_sender text;
+BEGIN
+  IF EXISTS (SELECT 1 FROM app_settings WHERE key = 'sender_email_backfill_v1') THEN
+    RETURN;
+  END IF;
+
+  SELECT lower(btrim(value->>'email'))
+    INTO oauth_email
+    FROM app_settings
+   WHERE key = 'gmail_oauth';
+
+  pre_sender := NULLIF(btrim(current_setting('ff.pre_sender', true)), '');
+
+  IF oauth_email IS NOT NULL
+     AND pre_sender IS NOT NULL
+     AND oauth_email = pre_sender
+     AND oauth_email ~ $re$^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,}$re$
+  THEN
+    UPDATE proposals
+       SET sender_email = oauth_email
+     WHERE sender_email IS NULL
+       AND sent_at IS NOT NULL
+       AND status IS DISTINCT FROM 'draft';
+  END IF;
+
+  INSERT INTO app_settings (key, value, updated_at)
+  VALUES ('sender_email_backfill_v1', '{"done":true}'::jsonb, NOW())
+  ON CONFLICT (key) DO NOTHING;
+END
+$ff_sender_email$;
+
+UPDATE proposals
+   SET sender_email = NULL
+ WHERE sender_email IS NOT NULL
+   AND btrim(sender_email) = '';
+
 -- Background drafting jobs (single-lead drafts and rewrites) so the CRM doesn't
 -- have to wait on a long request. reviewed_at marks a draft as opened in the CRM.
 CREATE TABLE IF NOT EXISTS proposal_jobs (

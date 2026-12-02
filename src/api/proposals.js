@@ -8,6 +8,7 @@ const { appendDraftExclusion, isPestCompanyName, PEST_NAME_REASON } = require('.
 const { ARCHIVED_LEAD_REASON, isArchivedLead } = require('../db/pest-archive');
 const { draftProposal, runProposalBatch, getSetting, isRunning, rebuildOnepager } = require('../proposals/draft');
 const send    = require('../proposals/send');
+const { getSenderAddress, sameSenderAddress } = require('../proposals/sender');
 const jobs    = require('../proposals/jobs');
 const pilotFlags = require('../pilot/flags');
 const pilotTokens = require('../pilot/tokens');
@@ -121,7 +122,7 @@ router.get('/summary', async (req, res) => {
       config: {
         model: cfg.MODEL, nightly_count: cfg.NIGHTLY_COUNT, auto_draft: cfg.AUTO_DRAFT, tiers: cfg.TIERS, excluded: cfg.EXCLUDED_INDUSTRIES, cron: cfg.CRON,
         followup_days: cfg.FOLLOWUP_DAYS, web_search: cfg.WEB_SEARCH, reviews: cfg.FETCH_REVIEWS,
-        sender: { name: cfg.SENDER.name, email: cfg.SENDER.email, calendly: cfg.SENDER.calendly, address: cfg.SENDER.address },
+        sender: { name: cfg.SENDER.name, email: await require('../proposals/sender').getSenderAddress(), calendly: cfg.SENDER.calendly, address: cfg.SENDER.address },
       },
     });
   } catch (err) { fail(res, err); }
@@ -395,6 +396,10 @@ router.post('/:id/seen', async (req, res) => {
 // POST /api/proposals/:id/stop — stop follow-ups (e.g. you talked on the phone)
 router.post('/:id/stop', async (req, res) => {
   try {
+    const current = await pool.query('SELECT status, stop_reason FROM proposals WHERE id = $1', [req.params.id]);
+    if (current.rows[0] && current.rows[0].status === 'manual_review' && current.rows[0].stop_reason !== send.STALE_MAILBOX_REASON) {
+      return res.status(409).json({ error: 'Nothing to stop.' });
+    }
     const p = await send.stopSequence(req.params.id, req.body?.reason || 'Stopped by Kelby');
     if (!p) return res.status(409).json({ error: 'Nothing to stop.' });
     res.json(withUrl(p));
@@ -406,7 +411,10 @@ router.post('/:id/replied', async (req, res) => {
   try {
     const { rows } = await pool.query(`SELECT pr.*, p.stage FROM proposals pr JOIN prospects p ON p.id = pr.prospect_id WHERE pr.id = $1`, [req.params.id]);
     if (!rows.length) return res.status(404).json({ error: 'Not found' });
-    if (rows[0].status !== 'sent') return res.status(409).json({ error: 'Only a sequence that is out can be marked replied.' });
+    if (rows[0].status === 'manual_review' && rows[0].stop_reason !== send.STALE_MAILBOX_REASON) {
+      return res.status(409).json({ error: 'Only a sequence that is out can be marked replied.' });
+    }
+    if (!['sent', 'manual_review'].includes(rows[0].status)) return res.status(409).json({ error: 'Only a sequence that is out can be marked replied.' });
     await send.applyOutcome(rows[0], { kind: 'replied', snippet: req.body?.note || 'marked by Kelby' }, { date: new Date() });
     const fresh = await pool.query('SELECT * FROM proposals WHERE id = $1', [req.params.id]);
     res.json(withUrl(fresh.rows[0]));
@@ -466,9 +474,23 @@ router.post('/:id/mark-sent', async (req, res) => {
       res.status(400).json({ error: 'Add a recipient email before marking this as sent.' });
       return;
     }
-    if (p.status !== 'draft') {
+    const staleHold = p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON;
+    if (p.status !== 'draft' && !staleHold) {
       await db.query('ROLLBACK');
       res.status(409).json({ error: `Cannot mark as sent — this proposal is ${p.status}.` });
+      return;
+    }
+    const senderEmail = await getSenderAddress();
+    if (!senderEmail) {
+      await db.query('ROLLBACK');
+      res.status(400).json({ error: 'No sending address. Connect Gmail in Settings.' });
+      return;
+    }
+    // A held row with a thread from another mailbox must not continue into
+    // that thread. No thread, or the same mailbox, can continue.
+    if (staleHold && (p.thread_id || p.message_id) && !sameSenderAddress(p.sender_email, senderEmail)) {
+      await db.query('ROLLBACK');
+      res.status(409).json({ error: send.STALE_MAILBOX_REASON });
       return;
     }
     const blocking = await blockingSibling(db, p.prospect_id, p.id);
@@ -479,17 +501,21 @@ router.post('/:id/mark-sent', async (req, res) => {
     }
 
     const now = new Date();
-    const fu1 = new Date(now); fu1.setDate(fu1.getDate() + 3);
-    const fu2 = new Date(now); fu2.setDate(fu2.getDate() + 10);
+    const fresh1 = new Date(now); fresh1.setDate(fresh1.getDate() + 3);
+    const fresh2 = new Date(now); fresh2.setDate(fresh2.getDate() + 10);
+    const keepSchedule = p.status === 'manual_review' && p.followup1_due_at;
+    const fu1 = keepSchedule ? p.followup1_due_at : fresh1;
+    const fu2 = keepSchedule ? p.followup2_due_at : fresh2;
+    const sentAt = p.status === 'manual_review' && p.sent_at ? p.sent_at : now;
     const note = req.body?.note || 'Manual outreach';
     await db.query(
-      `UPDATE proposals SET status = 'sent', sent_at = $2,
+      `UPDATE proposals SET status = 'sent', sent_at = $2, sender_email = $5,
         followup1_due_at = $3, followup2_due_at = $4,
         stop_reason = NULL, error = NULL, send_attempt_key = NULL,
         followup_argument_attempts = 0, followup_transient_attempts = 0,
         first_transient_at = NULL, next_retry_at = NULL
        WHERE id = $1`,
-      [p.id, now, fu1, fu2]
+      [p.id, sentAt, fu1, fu2, senderEmail]
     );
     await db.query(
       `UPDATE prospects SET stage = CASE WHEN stage IN ('found','qualified') THEN 'contacted' ELSE stage END,
@@ -617,6 +643,24 @@ router.post('/:id/restore', async (req, res) => {
         if (isArchivedLead(p)) {
           await db.query('ROLLBACK');
           res.status(409).json({ error: `${ARCHIVED_LEAD_REASON}.` });
+          return;
+        }
+        if (p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON) {
+          const current = await getSenderAddress();
+          if (!sameSenderAddress(p.sender_email, current)) {
+            await db.query('ROLLBACK');
+            res.status(409).json({ error: send.STALE_MAILBOX_REASON });
+            return;
+          }
+          await db.query(
+            `UPDATE proposals
+                SET status = 'sent', stop_reason = NULL, error = NULL
+              WHERE id = $1`,
+            [p.id]
+          );
+          await db.query('COMMIT');
+          const resumed = await pool.query('SELECT * FROM proposals WHERE id = $1', [p.id]);
+          res.json(withUrl(resumed.rows[0]));
           return;
         }
         if (!['discarded', 'superseded'].includes(p.status)) {

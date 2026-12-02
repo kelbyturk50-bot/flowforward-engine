@@ -24,6 +24,7 @@ const {
   _setRandom, sendReadiness, _setAlertHook,
 } = require('../src/proposals/send');
 const { missingRecipient } = require('../src/proposals/recipient');
+const { getSenderAddress } = require('../src/proposals/sender');
 const cfg = require('../src/proposals/config');
 const { revokeForProposal } = require('../src/pilot/tokens');
 
@@ -95,15 +96,19 @@ async function insertProposal(prospectId, fields = {}) {
   const sent1 = fields.followup1SentAt === undefined ? null : fields.followup1SentAt;
   const createdAt = fields.createdAt || new Date();
   const reviewedAt = fields.reviewedAt === undefined ? null : fields.reviewedAt;
+  // A sent row belongs to the mailbox that is current at insert time, so a
+  // later follow-up still threads. Drafts have no sender until they go out.
+  const senderEmail = draft ? null : (fields.senderEmail === undefined ? await getSenderAddress() : fields.senderEmail);
   const { rows } = await pool.query(
     `INSERT INTO proposals (
        prospect_id, version, status, slug, to_email, to_name, subject, body, followup1, followup2,
-       sent_at, followup1_due_at, followup2_due_at, followup1_sent_at, message_id, created_at, reviewed_at
+       sent_at, followup1_due_at, followup2_due_at, followup1_sent_at, message_id, created_at, reviewed_at,
+       sender_email
      ) VALUES (
        $1, 1, $2, $3, $4, 'Dana', 'A note', 'Hello from the draft.', 'Checking back.', 'Last note.',
-       $5, $6, $7, $8, $9, $10, $11
+       $5, $6, $7, $8, $9, $10, $11, $12
      ) RETURNING *`,
-    [prospectId, status, slug, toEmail, sentAt, due1, due2, sent1, `<${slug}@localhost>`, createdAt, reviewedAt]
+    [prospectId, status, slug, toEmail, sentAt, due1, due2, sent1, `<${slug}@localhost>`, createdAt, reviewedAt, senderEmail]
   );
   return rows[0];
 }

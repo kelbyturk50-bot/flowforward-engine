@@ -26,6 +26,10 @@ if (!nodeOptions.includes(preloadPath)) {
 }
 
 blankLiveCredentials();
+// A fixture mailbox, not a credential. Empty string would let dotenv refill a
+// real GMAIL_USER; this value blocks that and gives tests a sender. A test
+// that deletes GMAIL_USER and has no gmail_oauth row has no sending address.
+process.env.GMAIL_USER = 'sender@example.com';
 process.env.NODE_ENV = 'test';
 process.env.DISABLE_CRON = '1';
 if (!process.env.PUBLIC_BASE_URL || !/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(process.env.PUBLIC_BASE_URL)) {

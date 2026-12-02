@@ -179,7 +179,7 @@ function ProposalSettings({ version }) {
               : <>On demand only, from the Proposals page or a lead.</>} {s.eligible_leads} {c.tiers.join('/')}-tier leads ready.</dd>
             <dt>Skips</dt><dd>{c.excluded.join(', ') || 'nothing'}</dd>
             <dt>Research</dt><dd>Website{c.reviews ? ', Google reviews' : ''}{c.web_search ? ', web search (owner, socials)' : ''}. Model: {c.model}.</dd>
-            <dt>Sends from</dt><dd>{c.sender.name} &lt;{c.sender.email}&gt; · booking link {c.sender.calendly}</dd>
+            <dt>Sends from</dt><dd>{c.sender.email ? <>{c.sender.name} &lt;{c.sender.email}&gt;</> : <span className="warn-text">Not connected</span>} · booking link {c.sender.calendly}</dd>
             <dt>Footer address</dt><dd>{c.sender.address || <span className="warn-text">Not set (SENDER_ADDRESS)</span>}</dd>
             <dt>Follow-ups</dt><dd>Day {c.followup_days.join(' and day ')}, weekdays 8am–5pm, stopped by any reply, booking, bounce or opt-out.</dd>
             <dt>Today</dt><dd>{s.sent_today} of {s.daily_limit} emails sent · {money2(s.spend_this_month)} spent on drafts this month</dd>

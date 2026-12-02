@@ -157,6 +157,10 @@ async function applyMainSchema() {
         if (isBootTimeout(err) && timeoutSqlState(err) === '55P03') failedLock = true;
         throw err;
       }
+      // Pre-F-012 sender for the one-time sender_email fill in schema.sql.
+      // A bound parameter. An empty string means "do not fill".
+      const { preF012Sender } = require('../proposals/sender');
+      await client.query("SELECT set_config('ff.pre_sender', $1, true)", [preF012Sender() || '']);
       await client.query(sql);
       await client.query('COMMIT');
       return;

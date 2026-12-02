@@ -316,9 +316,10 @@ describe('schema boot lock', () => {
         "SET LOCAL statement_timeout = '60s'",
         'SELECT pg_advisory_xact_lock($1::bigint)',
       ]);
-      assert.ok(calls[4].length > 1000);
-      assert.equal(calls[5], 'COMMIT');
-      assert.equal(calls.length, 6);
+      assert.match(calls[4], /set_config\('ff\.pre_sender'/);
+      assert.ok(calls[5].length > 1000);
+      assert.equal(calls[6], 'COMMIT');
+      assert.equal(calls.length, 7);
       assert.equal(released(), 1);
     });
     _setMainSchemaTimeouts({ lockTimeout: '200', statementTimeout: '2000' });
@@ -333,7 +334,8 @@ describe('schema boot lock', () => {
         ]);
         assert.deepEqual(params[1], ['200']);
         assert.deepEqual(params[2], ['2000']);
-        assert.equal(calls[5], 'COMMIT');
+        assert.match(calls[4], /set_config\('ff\.pre_sender'/);
+        assert.equal(calls[6], 'COMMIT');
         assert.equal(released(), 1);
       });
     } finally {

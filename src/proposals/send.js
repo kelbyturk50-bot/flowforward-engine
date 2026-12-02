@@ -1,6 +1,7 @@
-// Sending and follow-up. Email goes out through Gmail (flowforward50@gmail.com)
-// with an app password, so every message also lands in that account's Sent
-// folder and replies land in its inbox like normal.
+// Sending and follow-up. Email goes out through the connected Gmail account,
+// so every message lands in that account's Sent folder and replies land in
+// its inbox. The From address is getSenderAddress() (the OAuth mailbox, else
+// GMAIL_USER). With neither, nothing is sent.
 //
 // Flow: Kelby approves a draft in the CRM → first email goes out now →
 // follow-up 1 and 2 go out as replies in the same thread on day 3 and day 10
@@ -25,6 +26,7 @@ const ACTIVE_STAGES_TO_STOP = ['responded', 'qualified', 'proposal', 'won', 'los
 const GENERIC_DOMAINS = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com', 'aol.com', 'live.com', 'msn.com', 'comcast.net', 'me.com', 'protonmail.com'];
 
 const gmail = require('./gmail');
+const { getSenderAddress, sameSenderAddress, listUnsubscribe } = require('./sender');
 
 // How mail goes out: the Gmail API (HTTPS) when Gmail is connected in Settings;
 // otherwise SMTP with an app password (only works on Railway Pro, which allows SMTP).
@@ -307,6 +309,7 @@ async function sendReadiness() {
       : 'Set up Gmail sending: add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Railway, then click Connect Gmail in Settings.');
   }
   if (!SENDER.address) problems.push('Add SENDER_ADDRESS (a mailing address for the email footer; the law requires one).');
+  if (!(await getSenderAddress())) problems.push('No sending address. Connect Gmail in Settings.');
   problems.halt = haltView(await loadHalt());
   if (consecutiveHolds >= HOLD_ALERT_AFTER_TICKS) {
     problems.push('Follow-ups are on hold: the inbox check is not caught up.');
@@ -315,6 +318,10 @@ async function sendReadiness() {
 }
 
 const MANUAL_REVIEW = 'Needs manual review: the send outcome is uncertain';
+// A follow-up whose intro was sent from another mailbox, or from a mailbox
+// we never recorded. The sequence stops for a person. Nothing is mailed,
+// and the old threadId is not passed to Gmail.
+const STALE_MAILBOX_REASON = 'Needs manual review: this follow-up was started from another mailbox';
 const RESEND_CONFIRM = 'Confirm before sending again';
 // F-009. Seeded off. Env can force it off and cannot force it on.
 const REPLY_WARNING_FLAG = 'FF_APPROVE_REPLY_WARNING';
@@ -333,6 +340,7 @@ const OUTAGE_LABELS = new Set(['quota', 'server', 'network', 'smtp']);
 
 let beforeFollowupClaim = null;
 let beforeTransport = null;
+let beforePrepare = null;
 let failNextRelease = false;
 let failNextPostSend = false;
 
@@ -348,6 +356,11 @@ function _beforeFollowupClaim(fn) {
 function _beforeTransport(fn) {
   testOnly('_beforeTransport');
   beforeTransport = fn;
+}
+
+function _beforePrepare(fn) {
+  testOnly('_beforePrepare');
+  beforePrepare = fn;
 }
 
 function _failNextRelease() {
@@ -391,6 +404,7 @@ function _resetSendTestHooks() {
   testOnly('_resetSendTestHooks');
   beforeFollowupClaim = null;
   beforeTransport = null;
+  beforePrepare = null;
   failNextRelease = false;
   failNextPostSend = false;
   randomSource = null;
@@ -923,24 +937,32 @@ async function approveAndSend(proposalId, options = {}) {
   // The prototype link's 14 days start when it is first shared.
   try { await require('../prototypes/store').restartClock(p.prospect_id); } catch (err) { console.error('[prototype] clock restart failed:', err && err.code); }
   await attachPrototypeUrl(p);
+  let fromAddress;
   let prepared;
   try {
-    // A render or MIME failure is a prepare failure: the draft goes back, nothing is sent.
+    // After the claim. A disconnect here puts the draft back; it does not
+    // stay 'sending'. A render or MIME failure does the same.
+    if (beforePrepare) await beforePrepare();
+    fromAddress = await getSenderAddress();
+    if (!fromAddress) {
+      throw Object.assign(new Error('No sending address. Connect Gmail in Settings.'), { status: 400 });
+    }
     const mail = {
-      from: { name: SENDER.name, address: SENDER.email },
+      from: { name: SENDER.name, address: fromAddress },
       to: envelopeTo(p.to_name, toAddress),
       subject: p.subject.trim(),
       text: renderMessage(p, 'first'),
       textEncoding: OUTREACH_TEXT_ENCODING,
-      headers: { 'List-Unsubscribe': `<mailto:${SENDER.email}?subject=unsubscribe>` },
+      headers: { 'List-Unsubscribe': listUnsubscribe(fromAddress) },
     };
     prepared = await prepareOutgoing(mail);
   } catch (err) {
-    const safe = publicSendFailure(err);
+    const missing = err && err.status === 400;
+    const safe = missing ? err.message : publicSendFailure(err);
     await pool.query(
       `UPDATE proposals SET status = 'draft', approved_at = NULL, send_attempt_key = NULL, error = $2 WHERE id = $1`,
       [p.id, safe]);
-    throw Object.assign(new Error(safe), { status: 502 });
+    throw Object.assign(new Error(safe), { status: missing ? 400 : 502 });
   }
   const gate = await recheckLead(p.prospect_id);
   let block = leadBlocksSend(gate);
@@ -994,13 +1016,13 @@ async function approveAndSend(proposalId, options = {}) {
   let updated;
   try {
     const result = await pool.query(
-      `UPDATE proposals SET status = 'sent', sent_at = NOW(), message_id = $2, thread_id = $5, error = NULL,
+      `UPDATE proposals SET status = 'sent', sent_at = NOW(), message_id = $2, thread_id = $5, sender_email = $7, error = NULL,
               stop_reason = NULL, send_attempt_key = NULL, followup_argument_attempts = 0,
               followup1_due_at = CASE WHEN COALESCE(followup1, '') <> '' THEN NOW() + make_interval(days => $3) END,
               followup2_due_at = CASE WHEN COALESCE(followup2, '') <> '' THEN NOW() + make_interval(days => $4) END
         WHERE id = $1 AND status = 'sending' AND send_attempt_key = $6
         RETURNING *`,
-      [p.id, info.messageId || null, d1 ?? 3, d2 ?? 10, info.threadId || null, attemptKey]);
+      [p.id, info.messageId || null, d1 ?? 3, d2 ?? 10, info.threadId || null, attemptKey, fromAddress]);
     if (!result.rowCount) {
       console.error(`[send] first send success write matched 0 rows for #${p.id}`);
       await pool.query(
@@ -1036,7 +1058,7 @@ async function logActivity(prospectId, type, body) {
 
 async function stopSequence(proposalId, reason, status = 'stopped', db = pool) {
   const { rows } = await db.query(
-    `UPDATE proposals SET status = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'draft') RETURNING *`,
+    `UPDATE proposals SET status = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'draft', 'manual_review') RETURNING *`,
     [proposalId, status, reason]);
   return rows[0] || null;
 }
@@ -1050,7 +1072,7 @@ async function stopLeadSequences(db, prospectId, reason) {
   if (leadStop) return leadStop(db, prospectId, reason);
   const { rows } = await db.query(
     `SELECT id, status FROM proposals
-      WHERE prospect_id = $1 AND status IN ('sent', 'draft', 'sending')
+      WHERE prospect_id = $1 AND status IN ('sent', 'draft', 'sending', 'manual_review')
       ORDER BY id
       FOR UPDATE`,
     [prospectId]
@@ -1187,6 +1209,20 @@ async function claimFollowupSend(p, sentColumn) {
   return rows.length ? key : null;
 }
 
+async function flagStaleMailbox(p) {
+  const res = await pool.query(
+    `UPDATE proposals
+        SET status = 'manual_review', stop_reason = $2, error = $2
+      WHERE id = $1 AND status = 'sent' AND send_attempt_key IS NULL
+      RETURNING id`,
+    [p.id, STALE_MAILBOX_REASON]
+  );
+  if (res.rowCount) {
+    console.error(`[send] follow-up for #${p.id} needs manual review: mailbox changed`);
+  }
+  return res.rowCount > 0;
+}
+
 async function markManualReview(id, sentColumn, key) {
   const res = await pool.query(
     `UPDATE proposals
@@ -1274,7 +1310,7 @@ async function recordHalt(klass, err) {
   const errorClass = klass && klass.label === 'sender' ? 'sender' : 'auth';
   const provider = haltProvider(err);
   const cause = haltCause(klass, err);
-  const identity = errorClass === 'sender' ? currentSenderIdentity() : null;
+  const identity = errorClass === 'sender' ? await currentSenderIdentity() : null;
   if (!existing || existing.event !== HALT_EVENT) {
     const state = {
       event: HALT_EVENT,
@@ -1320,17 +1356,19 @@ async function clearSenderAlert() {
   await pool.query('DELETE FROM app_settings WHERE key = ANY($1::text[])', [[SENDER_ALERT_KEY, HALT_KEY]]);
 }
 
-function currentSenderIdentity() {
+async function currentSenderIdentity() {
   return {
-    email: process.env.GMAIL_USER || SENDER.email,
+    email: await getSenderAddress(),
     name: process.env.SENDER_NAME || SENDER.name,
   };
 }
 
-function senderIdentityChanged(halt) {
+async function senderIdentityChanged(halt) {
   if (!halt || halt.error_class !== 'sender') return false;
   if (!halt.sender_email) return false;
-  return halt.sender_email !== (process.env.GMAIL_USER || SENDER.email);
+  const current = await getSenderAddress();
+  if (!current) return false;
+  return !sameSenderAddress(halt.sender_email, current);
 }
 
 async function credentialsPass() {
@@ -1527,7 +1565,10 @@ async function sendDueFollowupsLocked(deferProspectIds) {
       logFollowupSkip(p, err);
     }
   }
-  if (!(await mailMode()) || !SENDER.address || !inSendWindow()) return { sent: 0 };
+  const senderAddress = await getSenderAddress();
+  // No mailbox: do not send and do not flag. The address may come back on
+  // the next tick. A stale flag needs a current address to compare against.
+  if (!(await mailMode()) || !SENDER.address || !inSendWindow() || !senderAddress) return { sent: 0 };
   let sent = 0;
   let halted = false;
   for (const p of ready) {
@@ -1535,6 +1576,12 @@ async function sendDueFollowupsLocked(deferProspectIds) {
       if (deferLeads.has(p.prospect_id)) continue;
       if (p.do_not_contact || ACTIVE_STAGES_TO_STOP.includes(p.stage)) {
         await stopSequence(p.id, p.do_not_contact ? 'Lead is do-not-contact' : `Lead moved to ${p.stage}`);
+        continue;
+      }
+      // Unknown or a different mailbox. Do not pass that threadId, and do
+      // not send the follow-up. This does not use a daily-cap slot.
+      if (!sameSenderAddress(p.sender_email, senderAddress)) {
+        await flagStaleMailbox(p);
         continue;
       }
       if (await sentToday() >= cfg.SEND_DAILY_LIMIT) break;
@@ -1574,14 +1621,14 @@ async function sendDueFollowupsLocked(deferProspectIds) {
         await attachPrototypeUrl(p);
         const mail = {
           threadId: p.thread_id || undefined,
-          from: { name: SENDER.name, address: SENDER.email },
+          from: { name: SENDER.name, address: senderAddress },
           to: envelopeTo(p.to_name, toAddress),
           subject: /^re:/i.test(p.subject) ? p.subject : `Re: ${p.subject}`,
           text: renderMessage(p, which),
           textEncoding: OUTREACH_TEXT_ENCODING,
           inReplyTo: p.message_id || undefined,
           references: p.message_id ? [p.message_id] : undefined,
-          headers: { 'List-Unsubscribe': `<mailto:${SENDER.email}?subject=unsubscribe>` },
+          headers: { 'List-Unsubscribe': listUnsubscribe(senderAddress) },
         };
         const prepared = await prepareOutgoing(mail);
         const gate = await recheckLead(p.prospect_id);
@@ -1683,7 +1730,7 @@ async function sendDueFollowupsLocked(deferProspectIds) {
   if (!halted && openHalt && openHalt.error_class === 'sender') {
     // verify() does not try the from-address. A sender halt stays until a real
     // send succeeds, or the sending address changes.
-    if (senderIdentityChanged(openHalt)) await clearSenderAlert();
+    if (await senderIdentityChanged(openHalt)) await clearSenderAlert();
   } else if (!halted && await credentialsPass()) {
     await clearSenderAlert();
   }
@@ -1769,7 +1816,7 @@ async function applyOutcomeEffects(p, outcome, msg) {
     return;
   }
   const reason = kind === 'booked' ? 'Booked a call on Calendly' : 'They replied';
-  await pool.query(`UPDATE proposals SET status = 'replied', replied_at = $2, stop_reason = $3 WHERE id = $1 AND status = 'sent'`,
+  await pool.query(`UPDATE proposals SET status = 'replied', replied_at = $2, stop_reason = $3 WHERE id = $1 AND status IN ('sent', 'manual_review')`,
     [p.id, msg.date || new Date(), reason]);
   await pool.query(
     `UPDATE prospects SET stage = CASE WHEN stage IN ('found', 'contacted') THEN 'responded' ELSE stage END,
@@ -1823,7 +1870,8 @@ async function inboxCandidates() {
   const { rows } = await pool.query(
     `SELECT pr.*, p.stage, p.archived_at, p.company, p.do_not_contact
        FROM proposals pr JOIN prospects p ON p.id = pr.prospect_id
-      WHERE pr.status = 'sent' AND pr.to_email IS NOT NULL`);
+      WHERE (pr.status = 'sent' OR (pr.status = 'manual_review' AND pr.stop_reason = 'Needs manual review: this follow-up was started from another mailbox'))
+        AND pr.to_email IS NOT NULL`);
   return rows;
 }
 
@@ -1855,10 +1903,10 @@ async function applyFollowOn(p, outcome, msg) {
   return !!item;
 }
 
-function collectFollowOns(rows, messages, taken) {
+function collectFollowOns(rows, messages, taken, selfAddress) {
   const out = [];
   for (const msg of messages) {
-    if (taken.has(msg) || msg.from === SENDER.email.toLowerCase()) continue;
+    if (taken.has(msg) || sameSenderAddress(msg.from, selfAddress)) continue;
     for (const p of rows) {
       if (msg.date && p.sent_at && msg.date < new Date(p.sent_at)) continue;
       const outcome = classifyMessage(msg, p);
@@ -1876,10 +1924,12 @@ function keepInboxOutcome(row, outcome) {
   return outcome.kind === 'opted_out' || outcome.kind === 'bounced';
 }
 
-function collectInboxOutcomes(rows, messages) {
+function collectInboxOutcomes(rows, messages, selfAddress) {
   const outcomes = [];
   for (const msg of messages) {
-    if (msg.from === SENDER.email.toLowerCase()) continue;
+    // Only the connected mailbox is "us". A message from the previous
+    // sending address is not skipped: it is not this account's own send.
+    if (sameSenderAddress(msg.from, selfAddress)) continue;
     for (const p of rows) {
       if (p._done || (msg.date && p.sent_at && msg.date < new Date(p.sent_at))) continue;
       const outcome = classifyMessage(msg, p);
@@ -1894,11 +1944,12 @@ function collectInboxOutcomes(rows, messages) {
 async function applyInboxMessages(messages) {
   const rows = await inboxCandidates();
   const convo = await conversationCandidates();
-  const outcomes = collectInboxOutcomes(rows, messages);
+  const selfAddress = await getSenderAddress();
+  const outcomes = collectInboxOutcomes(rows, messages, selfAddress);
   for (const [p, o, msg] of outcomes) await applyOutcome(p, o, msg);
   const taken = new Set(outcomes.map(([, , m]) => m));
   let followOns = 0;
-  for (const [p, o, msg] of collectFollowOns(convo, messages, taken)) if (await applyFollowOn(p, o, msg)) followOns++;
+  for (const [p, o, msg] of collectFollowOns(convo, messages, taken, selfAddress)) if (await applyFollowOn(p, o, msg)) followOns++;
   require('./inbox').kick();
   return { checked: messages.length, matched: outcomes.length, follow_ons: followOns };
 }
@@ -2021,9 +2072,10 @@ async function checkInbox() {
       } else {
         messages = await fetchInbox(since);
       }
-      outcomes = collectInboxOutcomes(active, messages);
+      const selfAddress = await getSenderAddress();
+      outcomes = collectInboxOutcomes(active, messages, selfAddress);
       const taken = new Set(outcomes.map(([, , m]) => m));
-      followOns = collectFollowOns(convo, messages, taken);
+      followOns = collectFollowOns(convo, messages, taken, selfAddress);
     } catch (err) {
       console.error('[inbox] ✗ check failed:', err.message);
       if (err && err.setup) setupErr = err;
@@ -2114,10 +2166,10 @@ module.exports = {
   approveAndSend, sendDueFollowups, attachPrototypeUrl, withPrototype, checkInbox, inboxCandidates, conversationCandidates, applyInboxMessages, mailer, prepareOutgoing, senderTick, holdFollowups, followupsAfterInbox, stopSequence, classifyMessage, applyOutcome,
   missingRecipient, normalizeRecipient, storedRecipient, isPermanentFollowupError, isPermanentSmtpRecipient, classifyFollowupError, ARGUMENT_ATTEMPTS, claimFollowupAttempt,
   renderMessage, renderMessageHtml, addedLines, withBooking, fillPlaceholders, onepagerUrl, inSendWindow, sendReadiness, sentToday, mailMode, _setTransport,
-  _beforeFollowupClaim, _beforeTransport, _failNextRelease, _failNextPostSend, _resetSendTestHooks,
+  _beforeFollowupClaim, _beforeTransport, _beforePrepare, _failNextRelease, _failNextPostSend, _resetSendTestHooks,
   _setRandom, _setAlertHook, _setCredentialCheck, _setSendTxnGate, afterLeadLock,
   backoffDelayMs, backoffDelayMinutes, recheckLead, BACKOFF_CAP_MS,
-  FOLLOWUP_BACKOFF_CAP_MS, FOLLOWUP_MAX_AGE_MS, RESEND_CONFIRM,
+  FOLLOWUP_BACKOFF_CAP_MS, FOLLOWUP_MAX_AGE_MS, RESEND_CONFIRM, STALE_MAILBOX_REASON,
   HOLD_ALERT_AFTER_TICKS, SCAN_TIMEOUT_MS, _resetFollowupHoldForTests,
   stopLeadSequences, markOptOut, lockLeadForUpdate, _setLeadStop, _setOptOutGate, _setLockGate,
 };
