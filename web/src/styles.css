@@ -474,6 +474,33 @@ label > .input { color: var(--ink); font-weight: 400; font-size: 1rem; }
 .reply-warning p { margin: 0; overflow-wrap: anywhere; }
 .reply-warning-actions { display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0; }
 .reply-warning-actions .btn { min-height: 44px; min-width: 44px; }
+.held-followup {
+  border: 1px solid var(--ochre);
+  border-left: 4px solid var(--ochre);
+  background: var(--ochre-wash);
+  color: var(--ink);
+  border-radius: var(--radius-s);
+  padding: .9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: .65rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.held-followup h3 { margin: 0; font-size: 1.05rem; }
+.held-followup p { margin: 0; overflow-wrap: anywhere; }
+.held-followup-error { color: var(--rust); font-weight: 600; }
+.held-actions { display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0; }
+.held-followup .btn {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.held-followup .confirm { background: var(--paper); max-width: 100%; }
 .check { flex-direction: row; align-items: center; gap: .5rem; color: var(--ink); }
 .check input { width: 18px; height: 18px; accent-color: var(--juniper); }
 .review-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 1.5rem; align-items: start; }
@@ -1638,6 +1665,10 @@ html body .prototype-root > p.prototype-ribbon[data-prototype-ribbon][role="note
   .link-row .btn, .action-bar .btn { max-width: 100%; white-space: normal; text-align: center; }
   .reply-warning-actions { flex-direction: column; }
   .reply-warning-actions .btn { width: 100%; white-space: normal; text-align: center; }
+  .held-actions { flex-direction: column; }
+  .held-followup .link-row { flex-direction: column; }
+  .held-actions .btn,
+  .held-followup .link-row .btn { width: 100%; }
   .action-bar { min-width: 0; }
   .prop-mini { min-width: 0; }
   .prop-mini .grow { min-width: 0; overflow-wrap: anywhere; }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { localToday } from './api';
 import { UNCONFIGURED_MESSAGE } from './api-base.js';
+import { HELD_MAILBOX_COPY, isStaleMailboxHold } from './views/held-followup.js';
 
 export const STAGES = [
   { id: 'found',        label: 'Found' },
@@ -155,19 +156,23 @@ export function BottomSheet({ open, onClose, title, children }) {
   );
 }
 
-export function Drawer({ open, onClose, children, label, wide }) {
+export function Drawer({ open, onClose, children, label, wide, id }) {
   const ref = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e) => e.key === 'Escape' && onClose();
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
     window.addEventListener('keydown', onKey);
     ref.current?.focus();
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return (
     <div className="drawer-wrap" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <aside className={`drawer ${wide ? 'drawer-wide' : ''}`} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} ref={ref}>
+      <aside id={id} className={`drawer ${wide ? 'drawer-wide' : ''}`} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} ref={ref}>
         <button className="drawer-close" onClick={onClose} aria-label="Close">×</button>
         {children}
       </aside>
@@ -236,6 +241,7 @@ export function proposalStatusCopy(p) {
   if (!p) return '';
   const blob = `${p.stop_reason || ''} ${p.error || ''}`;
   if (blob.includes('transient_max_age')) return 'Gmail kept failing for 3 days, so we stopped retrying.';
+  if (isStaleMailboxHold(p)) return HELD_MAILBOX_COPY;
   if (p.status === 'manual_review' || String(p.stop_reason || '').startsWith('Needs manual review')) {
     return 'The send may have gone out. Check Gmail before you retry it.';
   }
