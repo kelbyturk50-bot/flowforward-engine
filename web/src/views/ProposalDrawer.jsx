@@ -9,7 +9,15 @@ import ProspectViews from './ProspectViews';
 import { hasProspectViewFields } from './prospect-views.js';
 import { approveSendBody, isHeldBackConfirm, recentReplyDetails } from './approve-send.js';
 import HeldFollowupPanel from './HeldFollowupPanel.jsx';
-import { isStaleMailboxHold } from './held-followup.js';
+import { isStaleMailboxHold, UNCERTAIN_OUTCOME, UNCERTAIN_OUTCOME_NOTE } from './held-followup.js';
+
+// The held panel unmounts once an uncertain send-as-new moves the row out of
+// the stale-mailbox hold. The sentence stays here, on the drawer, and only
+// while this row is still that outcome.
+function uncertainDrawerNote(note, row) {
+  if (!note || !row || isStaleMailboxHold(row)) return false;
+  return row.stop_reason === UNCERTAIN_OUTCOME || row.error === UNCERTAIN_OUTCOME;
+}
 
 function guardedSend(p) {
   const reason = String(p.stop_reason || '').trim().toLowerCase();
@@ -28,6 +36,8 @@ function approveHeading(p) {
 export default function ProposalDrawer({ id, onClose, bump, openLead, openProposal }) {
   const [p, setP] = useState(null);
   const [error, setError] = useState(null);
+  const [uncertainNote, setUncertainNote] = useState('');
+  const uncertainFocusKey = useRef('');
   const openId = useRef(id);
   const focusId = useRef('');
   const [focusTick, setFocusTick] = useState(0);
@@ -63,13 +73,42 @@ export default function ProposalDrawer({ id, onClose, bump, openLead, openPropos
       return e || new Error('refresh failed');
     }
   };
-  useEffect(() => { setP(null); if (id) load(id); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setUncertainNote('');
+    uncertainFocusKey.current = '';
+    setP(null);
+    if (id) load(id);
+  }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!uncertainDrawerNote(uncertainNote, p) || !p || p.id !== id) return undefined;
+    const el = document.getElementById('held-send-uncertain');
+    if (!el) return undefined;
+    const key = `${p.id}:${p.updated_at || ''}`;
+    if (uncertainFocusKey.current === key) return undefined;
+    uncertainFocusKey.current = key;
+    el.focus();
+    return undefined;
+  }, [uncertainNote, p, id]);
 
   return (
     <Drawer open={!!id} onClose={onClose} label={p?.company ? `Proposal for ${p.company}` : 'Proposal'} wide id="proposal-drawer">
       {error && <div className="drawer-body"><ErrorNote error={error} onRetry={() => load()} /></div>}
       {!p && !error && <div className="drawer-body"><p className="muted">Loading…</p></div>}
-      {p && p.id === id && <Body key={`${p.id}-${p.updated_at}`} p={p} reload={load} bump={bump} openLead={openLead} openProposal={openProposal} onClose={onClose} placeFocus={placeFocus} />}
+      {p && p.id === id && (
+        <Body
+          key={`${p.id}-${p.updated_at}`}
+          p={p}
+          reload={load}
+          bump={bump}
+          openLead={openLead}
+          openProposal={openProposal}
+          onClose={onClose}
+          placeFocus={placeFocus}
+          uncertainNote={uncertainNote}
+          onUncertainOutcome={() => setUncertainNote(UNCERTAIN_OUTCOME_NOTE)}
+        />
+      )}
     </Drawer>
   );
 }
@@ -84,9 +123,10 @@ function ReplyWarning({ children }) {
   );
 }
 
-function Body({ p, reload, bump, openLead, openProposal, onClose, placeFocus }) {
+function Body({ p, reload, bump, openLead, openProposal, onClose, placeFocus, uncertainNote, onUncertainOutcome }) {
   const editable = p.status === 'draft';
   const staleHold = isStaleMailboxHold(p);
+  const showUncertain = uncertainDrawerNote(uncertainNote, p);
   const needsReview = p.status === 'manual_review' || String(p.stop_reason || '').startsWith('Needs manual review');
   const reviewCopy = staleHold ? '' : proposalStatusCopy(p);
   const noRecipient = missingRecipient(p.to_email);
@@ -183,7 +223,12 @@ function Body({ p, reload, bump, openLead, openProposal, onClose, placeFocus }) 
         </div>
       </header>
 
-      {reviewCopy && <div className="error-note" role="status"><p>{reviewCopy}</p></div>}
+      {showUncertain && (
+        <div id="held-send-uncertain" className="error-note" role="alert" tabIndex={-1}>
+          <p>{uncertainNote}</p>
+        </div>
+      )}
+      {!showUncertain && reviewCopy && <div className="error-note" role="status"><p>{reviewCopy}</p></div>}
       {!reviewCopy && !staleHold && p.error && <div className="error-note"><p>{p.error}</p></div>}
       {!reviewCopy && !staleHold && p.stop_reason && p.status !== 'draft' && <p className="muted">{p.stop_reason}</p>}
       {p.status === 'draft' && p.stop_reason === 'Confirm before sending again' && (
@@ -191,7 +236,7 @@ function Body({ p, reload, bump, openLead, openProposal, onClose, placeFocus }) 
       )}
 
       {staleHold && (
-        <HeldFollowupPanel proposal={p} reload={reload} bump={bump} placeFocus={placeFocus} />
+        <HeldFollowupPanel proposal={p} reload={reload} bump={bump} placeFocus={placeFocus} onUncertainOutcome={onUncertainOutcome} />
       )}
 
       {/* ── Actions ── */}

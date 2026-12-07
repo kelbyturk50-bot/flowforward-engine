@@ -81,6 +81,7 @@ export const api = {
   dismissJob: method(),
   markProposalSeen: method(),
   markSentProposal: method(),
+  sendAsNewProposal: method(),
   stopProposal: method(),
   repliedProposal: method(),
   discardProposal: method(),

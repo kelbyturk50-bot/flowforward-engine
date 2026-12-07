@@ -171,6 +171,7 @@ export const api = {
   removeChatFact:    (prospectId, field) => request('DELETE', `/api/chat/facts${qs({ prospect_id: prospectId, field })}`),
   voiceStatus:       ()             => request('GET', '/api/chat/voice'),
   markSentProposal:  (id, note, extra = {}) => request('POST', `/api/proposals/${id}/mark-sent`, { ...extra, ...(note != null ? { note } : {}) }),
+  sendAsNewProposal: (id)           => request('POST', `/api/proposals/${id}/send-as-new`, {}),
   stopProposal:      (id, reason)   => request('POST', `/api/proposals/${id}/stop`, { reason }),
   repliedProposal:   (id, note)     => request('POST', `/api/proposals/${id}/replied`, { note }),
   discardProposal:   (id, b = {})   => request('POST', `/api/proposals/${id}/discard`, b),
