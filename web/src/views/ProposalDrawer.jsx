@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { missingRecipient, recipientHint, trimRecipientEdges } from '../recipient';
 import { TryLiveDemoLink } from '../demo/DemoLinks';
@@ -8,6 +8,8 @@ import PrototypeCard from './PrototypeCard';
 import ProspectViews from './ProspectViews';
 import { hasProspectViewFields } from './prospect-views.js';
 import { approveSendBody, isHeldBackConfirm, recentReplyDetails } from './approve-send.js';
+import HeldFollowupPanel from './HeldFollowupPanel.jsx';
+import { isStaleMailboxHold } from './held-followup.js';
 
 function guardedSend(p) {
   const reason = String(p.stop_reason || '').trim().toLowerCase();
@@ -27,30 +29,47 @@ export default function ProposalDrawer({ id, onClose, bump, openLead, openPropos
   const [p, setP] = useState(null);
   const [error, setError] = useState(null);
   const openId = useRef(id);
+  const focusId = useRef('');
+  const [focusTick, setFocusTick] = useState(0);
   openId.current = id;
+  const placeFocus = useCallback((target) => {
+    focusId.current = target;
+    setFocusTick((n) => n + 1);
+  }, []);
+  useEffect(() => {
+    if (!focusTick) return undefined;
+    const el = document.getElementById(focusId.current);
+    if (el && typeof el.focus === 'function') el.focus();
+    return undefined;
+  }, [focusTick]);
 
-  const load = async (pid = id) => {
+  const load = async (pid = id, opts) => {
     // A send reload can finish after the drawer has moved. Ignore that
     // response so it cannot replace the proposal that is open now.
-    if (pid !== openId.current) return;
+    // quiet: the caller shows its own message. A failed refresh must not
+    // look like the write was refused.
+    const quiet = !!(opts && opts.quiet);
+    if (pid !== openId.current) return null;
     try {
       setError(null);
       const data = await api.proposal(pid);
-      if (pid !== openId.current) return;
+      if (pid !== openId.current) return null;
       setP(data);
       if (data.status === 'draft' && !data.reviewed_at) api.markProposalSeen(pid).then(() => bump()).catch(() => {});
+      return null;
     } catch (e) {
-      if (pid !== openId.current) return;
-      setError(e);
+      if (pid !== openId.current) return null;
+      if (!quiet) setError(e);
+      return e || new Error('refresh failed');
     }
   };
   useEffect(() => { setP(null); if (id) load(id); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <Drawer open={!!id} onClose={onClose} label={p?.company ? `Proposal for ${p.company}` : 'Proposal'} wide>
+    <Drawer open={!!id} onClose={onClose} label={p?.company ? `Proposal for ${p.company}` : 'Proposal'} wide id="proposal-drawer">
       {error && <div className="drawer-body"><ErrorNote error={error} onRetry={() => load()} /></div>}
       {!p && !error && <div className="drawer-body"><p className="muted">Loading…</p></div>}
-      {p && p.id === id && <Body key={`${p.id}-${p.updated_at}`} p={p} reload={load} bump={bump} openLead={openLead} openProposal={openProposal} onClose={onClose} />}
+      {p && p.id === id && <Body key={`${p.id}-${p.updated_at}`} p={p} reload={load} bump={bump} openLead={openLead} openProposal={openProposal} onClose={onClose} placeFocus={placeFocus} />}
     </Drawer>
   );
 }
@@ -65,10 +84,11 @@ function ReplyWarning({ children }) {
   );
 }
 
-function Body({ p, reload, bump, openLead, openProposal, onClose }) {
+function Body({ p, reload, bump, openLead, openProposal, onClose, placeFocus }) {
   const editable = p.status === 'draft';
+  const staleHold = isStaleMailboxHold(p);
   const needsReview = p.status === 'manual_review' || String(p.stop_reason || '').startsWith('Needs manual review');
-  const reviewCopy = proposalStatusCopy(p);
+  const reviewCopy = staleHold ? '' : proposalStatusCopy(p);
   const noRecipient = missingRecipient(p.to_email);
   const hint = noRecipient ? recipientHint(p.to_email) : '';
   const focusRecipient = () => {
@@ -148,7 +168,7 @@ function Body({ p, reload, bump, openLead, openProposal, onClose }) {
       <header className="lead-head">
         <FitBadge score={p.fit_score} tier={p.fit_tier} size="lg" />
         <div>
-          <h2>{p.company}</h2>
+          <h2 id="proposal-drawer-title" tabIndex={-1}>{p.company}</h2>
           <p className="muted">{p.industry}{p.city ? `, ${p.city}` : ''} <Stars rating={p.rating} reviews={p.review_count} /></p>
           <div className="head-chips">
             <ProposalChip status={p.status} verdict={a.fit_verdict} stopReason={p.stop_reason} />
@@ -164,14 +184,18 @@ function Body({ p, reload, bump, openLead, openProposal, onClose }) {
       </header>
 
       {reviewCopy && <div className="error-note" role="status"><p>{reviewCopy}</p></div>}
-      {!reviewCopy && p.error && <div className="error-note"><p>{p.error}</p></div>}
-      {!reviewCopy && p.stop_reason && p.status !== 'draft' && <p className="muted">{p.stop_reason}</p>}
+      {!reviewCopy && !staleHold && p.error && <div className="error-note"><p>{p.error}</p></div>}
+      {!reviewCopy && !staleHold && p.stop_reason && p.status !== 'draft' && <p className="muted">{p.stop_reason}</p>}
       {p.status === 'draft' && p.stop_reason === 'Confirm before sending again' && (
         <p className="muted">This was marked not sent. Approve only if you want to send it.</p>
       )}
 
+      {staleHold && (
+        <HeldFollowupPanel proposal={p} reload={reload} bump={bump} placeFocus={placeFocus} />
+      )}
+
       {/* ── Actions ── */}
-      <div className="action-bar">
+      {!staleHold && <div className="action-bar">
         {editable && <>
           <button
             className="btn"
@@ -211,7 +235,7 @@ function Body({ p, reload, bump, openLead, openProposal, onClose }) {
         {!editable && !needsReview && ['replied', 'finished', 'stopped', 'bounced', 'opted_out'].includes(p.status) && (
           <button className="btn btn-quiet" disabled={!!busy || rewriting} onClick={() => setRegen(r => !r)}>{rewriting ? 'Rewriting…' : 'Write a new version…'}</button>
         )}
-      </div>
+      </div>}
 
       {confirming && !recentReply && (
         <div className="confirm" role="alertdialog" aria-label="Confirm send">
