@@ -539,6 +539,27 @@ router.post('/:id/mark-sent', async (req, res) => {
   }
 });
 
+// POST /api/proposals/:id/send-as-new
+// Sends one follow-up that is held because the mailbox changed, as a new
+// email (no thread). The request body is ignored. The sender cron does not call this.
+// 200: the proposal row (status sent, sender_email, message_id, thread_id,
+//      the follow-up sent timestamp, stop_reason null) plus onepager_url.
+// 400 Bad request. | No sending address. Connect Gmail in Settings. |
+//     Add a valid "To" email before sending. | the SENDER_ADDRESS sentence.
+// 401 missing or wrong API key (shared /api guard). 404 Not found.
+// 409 wrong status or reason, send window, do-not-contact, lead stage,
+//     pest name, archived lead, empty follow-up, or a send already in flight.
+// 429 daily cap. 502 the email did not send; the hold is unchanged.
+// 409 Needs manual review: the send outcome is uncertain — the transport
+//     accepted, or the success write failed. That row is stopped, not retried.
+router.post('/:id/send-as-new', async (req, res) => {
+  const proposalId = proposalIdOrNull(req.params.id);
+  if (proposalId == null) return res.status(400).json({ error: 'Bad request.' });
+  try {
+    res.json(withUrl(await send.sendAsNewEmail(proposalId)));
+  } catch (err) { fail(res, err); }
+});
+
 // Skip demo columns and token rows that this boot has not created yet.
 // Missing pilot structures are not an error: the draft still discards.
 async function revokeDemoOnDiscard(db, proposalId) {
