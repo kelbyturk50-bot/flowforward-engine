@@ -13,6 +13,24 @@ const CONFIRM = 'This sends the follow-up now as a new email from sender@example
 const NO_ADDRESS = 'No sending address. Connect Gmail in Settings.';
 const DIDNT_SEND = 'The email didn\'t send. Try again.';
 const BLOCKED = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread. Send it as a new email, stop the sequence, mark it replied, or reconnect the old mailbox and use Restore.';
+const DNC_REASON = 'TEST: Peak Plumbing is marked do-not-contact.';
+const DNC_MARK = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread. Stop the sequence or mark it replied.';
+const NEEDS_RECIPIENT = 'Add a valid "To" email before sending.';
+const UNCERTAIN = 'Needs manual review: the send outcome is uncertain. Check Sent mail before you try again.';
+const FOOTER = '\n\n--\nFlowForward · 100 West Main Street, Saratoga Springs, UT 84045\nNot interested? Reply "no thanks" and I won\'t reach out again.';
+const FOLLOWUP_1 = [
+  'Checking back on the note I sent about the missed calls after hours.',
+  'The sample page shows a booking link, a text-back when a call is missed, and a follow-up when an estimate sits open.',
+  'The first note still has the link if it is easier to see than to read.',
+  'I can walk through it this week if that is useful.',
+  'Kelby',
+].join('\n\n') + FOOTER;
+const FOLLOWUP_2 = [
+  'Last note from me on this.',
+  'The missed-call text-back and the estimate follow-up are the two pieces I would set up first.',
+  'If the timing is off, no need to reply. I will leave it here.',
+  'Kelby',
+].join('\n\n') + FOOTER;
 
 const cors = {
   'access-control-allow-origin': 'http://localhost:5173',
@@ -30,10 +48,10 @@ function held(patch = {}) {
     industry: 'Plumbing',
     city: 'Ogden',
     state: 'UT',
-    subject: 'ideas for sample heating',
+    subject: 'Re: Re: ideas for sample heating',
     body: 'Hi Dana,\n\nA short note.\n\nKelby',
-    followup1: 'Checking back.',
-    followup2: 'Last note.',
+    followup1: 'Checking back on the note I sent about the missed calls after hours.',
+    followup2: 'Last note from me on this.',
     to_email: 'test+held@peak.test',
     to_name: 'Dana',
     stop_reason: STALE,
@@ -44,7 +62,7 @@ function held(patch = {}) {
     sent_at: '2026-11-01T18:00:00.000Z',
     analysis: { snapshot: 'Owner-operated shop.', fit_verdict: 'good' },
     versions: [{ id: 9, version: 1, status: 'manual_review' }],
-    preview: { first: 'Hi Dana', followup1: 'Checking back.', followup2: 'Last note.' },
+    preview: { first: `Hi Dana,\n\nA short note.\n\nKelby${FOOTER}`, followup1: FOLLOWUP_1, followup2: FOLLOWUP_2 },
     onepager: { headline: 'A sample page', observations: [{ title: 'Calls', detail: 'After hours' }] },
     onepager_url: 'https://example.test/p/peak',
     created_at: '2026-11-01T18:00:00.000Z',
@@ -60,6 +78,7 @@ function held(patch = {}) {
 }
 
 let mode = 'open';
+let posted = false;
 
 const summary = {
   eligible_leads: 1,
@@ -93,8 +112,41 @@ function summaryNow() {
 }
 
 function rowNow() {
-  if (mode === 'blocked') return held();
+  if (mode === 'blocked' || mode === 'dnc') return held({ do_not_contact: mode === 'dnc' });
+  if (mode === 'followup2') {
+    return held({
+      followup1_sent_at: '2026-11-04T18:00:00.000Z',
+      thread_id: null,
+      message_id: null,
+      sender_email: null,
+    });
+  }
+  if (mode === 'missing') {
+    return held({ to_email: '', thread_id: null, message_id: null, sender_email: null });
+  }
   return held({ thread_id: null, message_id: null, sender_email: null });
+}
+
+function stoppedUncertain() {
+  return held({
+    status: 'stopped',
+    stop_reason: 'Needs manual review: the send outcome is uncertain',
+    error: 'Needs manual review: the send outcome is uncertain',
+    updated_at: '2026-12-07T20:00:00.000Z',
+  });
+}
+
+function sentRow() {
+  return held({
+    status: 'sent',
+    stop_reason: null,
+    error: null,
+    sender_email: 'sender@example.test',
+    thread_id: 'thr-new',
+    message_id: '<new@example.com>',
+    followup1_sent_at: '2026-12-07T20:00:00.000Z',
+    updated_at: '2026-12-07T20:00:00.000Z',
+  });
 }
 
 function json(route, status, body) {
@@ -135,10 +187,17 @@ async function boot(page) {
     if (pathname === '/api/chat/facts') return json(route, 200, { facts: [] });
     if (pathname === '/api/inbox') return json(route, 200, { items: [], counts: { needs: 0, fyi: 0, handled: 0, working: 0, waiting: 0 } });
     if (request.method() === 'POST' && pathname === '/api/proposals/9/send-as-new') {
+      posted = true;
+      if (mode === 'uncertain') return json(route, 409, { error: 'Needs manual review: the send outcome is uncertain' });
+      if (mode === 'success') return json(route, 200, sentRow());
       return json(route, 502, { error: DIDNT_SEND });
     }
     if (pathname === '/api/proposals') return json(route, 200, { proposals: [rowNow()] });
-    if (pathname === '/api/proposals/9' && request.method() === 'GET') return json(route, 200, rowNow());
+    if (pathname === '/api/proposals/9' && request.method() === 'GET') {
+      if (posted && mode === 'uncertain') return json(route, 200, stoppedUncertain());
+      if (posted && mode === 'success') return json(route, 200, sentRow());
+      return json(route, 200, rowNow());
+    }
     return json(route, 200, {});
   });
 }
@@ -183,6 +242,18 @@ async function show(page, selector) {
   }, selector);
 }
 
+async function expectPreviewScrolls(page, confirm) {
+  const metrics = await confirm.locator('.held-send-preview-body').evaluate((el) => ({
+    scrolls: el.scrollHeight > el.clientHeight + 1,
+    whiteSpace: getComputedStyle(el).whiteSpace,
+    overflowY: getComputedStyle(el).overflowY,
+  }));
+  expect(metrics.scrolls).toBe(true);
+  expect(metrics.whiteSpace).toContain('pre-wrap');
+  expect(['auto', 'scroll']).toContain(metrics.overflowY);
+  await noOverflow(page);
+}
+
 async function shoot(page, drawer, name) {
   await ready(page);
   await noOverflow(page);
@@ -214,12 +285,36 @@ test.describe('F-012 send as new email', () => {
       const confirm = drawer.getByRole('alertdialog', { name: 'Confirm send as new email' });
       await expect(confirm).toBeVisible();
       await expect(confirm).toContainText(CONFIRM);
+      await expect(confirm.getByText('Follow-up 1, as it will be sent')).toBeVisible();
+      await expect(confirm.getByText('Subject: ideas for sample heating')).toBeVisible();
+      await expect(confirm.locator('.held-send-preview-body')).toContainText('Not interested? Reply "no thanks"');
+      await expect(drawer.getByRole('button', { name: 'Stop sequence' })).toHaveCount(0);
       await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeVisible();
       await expect(confirm.getByRole('button', { name: 'Send new email' })).toBeVisible();
-      await show(page, '#held-confirm');
+      await expectPreviewScrolls(page, confirm);
+      await show(page, '#held-confirm .link-row');
+      await expect(confirm.getByRole('button', { name: 'Send new email' })).toBeInViewport();
+      await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeInViewport();
       await shoot(page, drawer, `confirm-${width}`);
+      await shoot(page, drawer, `confirm-followup1-${width}`);
       await confirm.getByRole('button', { name: 'Cancel' }).click();
       await expect(drawer.getByRole('button', { name: 'Send as new email' })).toBeEnabled();
+      await expect(drawer.getByRole('button', { name: 'Stop sequence' })).toBeVisible();
+
+      posted = false;
+      mode = 'followup2';
+      await page.reload();
+      const second = await openHeld(page);
+      await second.getByRole('button', { name: 'Send as new email' }).click();
+      const confirm2 = second.getByRole('alertdialog', { name: 'Confirm send as new email' });
+      await expect(confirm2.getByText('Follow-up 2 (last), as it will be sent')).toBeVisible();
+      await expect(confirm2.getByText('Subject: ideas for sample heating')).toBeVisible();
+      await expect(confirm2.locator('.held-send-preview-body')).toContainText('Last note from me on this.');
+      await expectPreviewScrolls(page, confirm2);
+      await show(page, '#held-confirm .link-row');
+      await expect(confirm2.getByRole('button', { name: 'Cancel' })).toBeInViewport();
+      await shoot(page, second, `confirm-followup2-${width}`);
+      await confirm2.getByRole('button', { name: 'Cancel' }).click();
 
       mode = 'no-address';
       await page.reload();
@@ -239,6 +334,55 @@ test.describe('F-012 send as new email', () => {
       await show(page, '.held-followup');
       await shoot(page, blocked, `mark-sent-disabled-${width}`);
 
+      posted = false;
+      mode = 'dnc';
+      await page.reload();
+      const dnc = await openHeld(page);
+      const dncSend = dnc.getByRole('button', { name: 'Send as new email' });
+      await expect(dncSend).toBeDisabled();
+      await expect(dnc.getByText(DNC_REASON)).toBeVisible();
+      await expect(dnc.getByRole('button', { name: 'Mark sent' })).toBeDisabled();
+      await expect(dnc.getByText(DNC_MARK)).toBeVisible();
+      await expect(dnc.getByText(/Send it as a new email/)).toHaveCount(0);
+      await show(page, '.held-followup');
+      await shoot(page, dnc, `dnc-${width}`);
+
+      posted = false;
+      mode = 'missing';
+      await page.reload();
+      const missing = await openHeld(page);
+      const missingSend = missing.getByRole('button', { name: 'Send as new email' });
+      await expect(missingSend).toBeDisabled();
+      await expect(missing.getByText(NEEDS_RECIPIENT)).toBeVisible();
+      await expect(missing.getByText(/Send it as a new email/)).toHaveCount(0);
+      await show(page, '.held-followup');
+      await shoot(page, missing, `missing-recipient-${width}`);
+
+      posted = false;
+      mode = 'uncertain';
+      await page.reload();
+      const uncertain = await openHeld(page);
+      await uncertain.getByRole('button', { name: 'Send as new email' }).click();
+      await uncertain.getByRole('button', { name: 'Send new email' }).click();
+      const uncertainAlert = uncertain.getByRole('alert');
+      await expect(uncertainAlert).toContainText(UNCERTAIN);
+      await expect(uncertain.getByText(/may have gone out/)).toHaveCount(0);
+      await expect(uncertain.getByRole('region', { name: 'Held follow-up' })).toHaveCount(0);
+      await show(page, '#held-send-uncertain');
+      await shoot(page, uncertain, `uncertain-${width}`);
+
+      posted = false;
+      mode = 'success';
+      await page.reload();
+      const success = await openHeld(page);
+      await success.getByRole('button', { name: 'Send as new email' }).click();
+      await success.getByRole('button', { name: 'Send new email' }).click();
+      const toast = page.locator('.toast.show');
+      await expect(toast).toHaveText('Sent as a new email.');
+      await expect.poll(() => toast.evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
+      await page.screenshot({ path: path.join(DOCS, `success-toast-${width}.png`) });
+
+      posted = false;
       mode = 'open';
       await page.reload();
       const erred = await openHeld(page);

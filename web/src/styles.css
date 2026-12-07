@@ -501,6 +501,28 @@ label > .input { color: var(--ink); font-weight: 400; font-size: 1rem; }
   text-align: center;
 }
 .held-followup .confirm { background: var(--paper); max-width: 100%; }
+.held-send-preview {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.held-send-preview-body {
+  margin: 0;
+  max-height: 9.5rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: .93rem;
+  line-height: 1.45;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  padding: .7rem .8rem;
+  min-width: 0;
+}
 /* One disabled fill for every held action, including Stop, Mark sent, and Restore. */
 .held-followup .btn.held-off,
 .held-followup .btn.held-off:hover,
@@ -1692,6 +1714,7 @@ html body .prototype-root > p.prototype-ribbon[data-prototype-ribbon][role="note
   .reply-warning-actions { flex-direction: column; }
   .reply-warning-actions .btn { width: 100%; white-space: normal; text-align: center; }
   .held-actions { flex-direction: column; }
+  .held-send-preview-body { max-height: 8rem; }
   .held-followup .link-row { flex-direction: column; }
   .held-actions .btn,
   .held-followup .link-row .btn { width: 100%; }

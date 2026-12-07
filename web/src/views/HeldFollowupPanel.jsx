@@ -11,6 +11,7 @@ import {
   restoreState,
   SAVED_REFRESH,
   sendAsNewConfirmBody,
+  sendAsNewPreview,
   sendAsNewState,
 } from './held-followup.js';
 
@@ -62,7 +63,7 @@ const TRIGGER = {
   'send-as-new': 'held-send-as-new',
 };
 
-const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
+const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), .held-send-preview-body';
 
 function tabbables(root) {
   return [...root.querySelectorAll(TABBABLE)].filter((el) => el.tabIndex !== -1);
@@ -82,7 +83,7 @@ function heldClass(base, disabled) {
   return disabled ? `${base} held-off` : base;
 }
 
-export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }) {
+export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus, onUncertainOutcome }) {
   const [sender, setSender] = useState({ phase: 'loading', email: null });
   const [attempt, setAttempt] = useState(0);
   const [confirm, setConfirm] = useState(null);
@@ -206,7 +207,10 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
       setError(message);
       // Already sending, or a send whose outcome is uncertain, may have
       // changed the row. Reload it before the lock drops so a second tap
-      // cannot start another send, then show the sentence on the true state.
+      // cannot start another send. An uncertain outcome moves the row out
+      // of the hold, so the drawer keeps that sentence after this panel
+      // unmounts and focuses it once the reloaded row is on screen.
+      if (raw === UNCERTAIN_OUTCOME && onUncertainOutcome) onUncertainOutcome();
       if (raw === ALREADY_SENDING || raw === UNCERTAIN_OUTCOME) {
         try { await reload(proposal.id, { quiet: true }); } catch { /* the sentence stays */ }
       }
@@ -248,6 +252,7 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
     ? sendAsNew.reason
     : '';
   const sendReasonId = sharedLeadReason ? 'held-lead-reason' : (sendAsNew.reason ? 'held-send-as-new-reason' : undefined);
+  const sendPreview = sendAsNewPreview(proposal);
   const restoreReasonId = sharedLeadReason ? 'held-lead-reason' : 'held-restore-reason';
   const markReasonId = sharedLeadReason ? 'held-lead-reason' : (markSent.reason ? 'held-mark-sent-reason' : undefined);
 
@@ -265,7 +270,7 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
       {error && (
         <p id="held-error" className="held-followup-error" role="alert" tabIndex={-1}>{error}</p>
       )}
-      <div className="held-actions">
+      {!confirm && <div className="held-actions">
         <button
           type="button"
           id="held-send-as-new"
@@ -308,7 +313,7 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
             Try again
           </button>
         )}
-      </div>
+      </div>}
       {dialog && (
         <div
           className="confirm"
@@ -320,6 +325,18 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
         >
           <p><strong>{dialog.title}</strong></p>
           <p>{dialogBody}</p>
+          {confirm === 'send-as-new' && sendPreview && (
+            <div className="held-send-preview" role="group" aria-label={sendPreview.label}>
+              <p id="held-send-preview-label">{sendPreview.label}</p>
+              <p>Subject: {sendPreview.subject}</p>
+              <pre
+                className="held-send-preview-body"
+                tabIndex={0}
+                aria-readonly="true"
+                aria-labelledby="held-send-preview-label"
+              >{sendPreview.body}</pre>
+            </div>
+          )}
           <div className="link-row">
             <button type="button" className="btn btn-quiet" disabled={!!busy} onClick={() => { void commit(confirm); }}>
               {busy === confirm ? dialog.busy : dialog.yes}
