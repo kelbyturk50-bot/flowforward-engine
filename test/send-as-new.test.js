@@ -89,7 +89,7 @@ async function held(tag, extra = {}) {
        sent_at, followup1_due_at, followup1_sent_at, followup2_due_at, message_id, thread_id,
        sender_email, stop_reason, send_attempt_key, send_attempted_at
      ) VALUES (
-       $1, 1, 'manual_review', $2, $3, 'Dana', 'ideas for sample heating', 'Hello from the intro.',
+       $1, 1, 'manual_review', $2, $3, 'Dana', $14, 'Hello from the intro.',
        $4, $5,
        NOW() - INTERVAL '4 days', NOW() - INTERVAL '1 hour', $6, $7, $8, $9,
        $10, $11, $12, $13
@@ -108,6 +108,7 @@ async function held(tag, extra = {}) {
       extra.stop_reason || send.STALE_MAILBOX_REASON,
       extra.send_attempt_key || null,
       extra.send_attempted_at || null,
+      extra.subject === undefined ? 'ideas for sample heating' : extra.subject,
     ]
   );
   return { id: rows[0].id, prospect, email };
@@ -181,7 +182,9 @@ describe('send held follow-up as a new email', { concurrency: false }, () => {
     await connectOauth(OAUTH);
     useTransport();
     send._resetSendTestHooks();
+    send._resetFollowupHoldForTests();
     gmail._setApiForTests(null);
+    await pool.query(`DELETE FROM app_settings WHERE key = 'followups.halted'`);
   });
   afterEach(() => {
     send._resetSendTestHooks();
@@ -206,7 +209,8 @@ describe('send held follow-up as a new email', { concurrency: false }, () => {
     assert.equal(mail.html, undefined);
     assert.equal(mail.textEncoding, 'base64');
     assert.deepEqual(mail.from, { name: cfg.SENDER.name, address: OAUTH });
-    assert.equal(mail.subject, 'Re: ideas for sample heating');
+    assert.equal(mail.subject, 'ideas for sample heating');
+    assert.equal(/^re\s*:/i.test(mail.subject), false);
     assert.equal(mail.headers['List-Unsubscribe'], `<mailto:${OAUTH}?subject=unsubscribe>`);
     const expected = send.renderMessage({
       ...mail, company: row.prospect.company, followup1: 'Checking back on the notes.',
@@ -229,6 +233,7 @@ describe('send held follow-up as a new email', { concurrency: false }, () => {
     assert.deepEqual(headerValues(parsed, 'content-transfer-encoding'), ['base64']);
     assert.equal(/multipart|text\/html/i.test(parsed.headers.map((h) => h.value).join('\n')), false);
     assert.equal(headerValues(parsed, 'from')[0], `${cfg.SENDER.name} <${OAUTH}>`);
+    assert.equal(headerValues(parsed, 'subject')[0], 'ideas for sample heating');
     const decoded = Buffer.from(parsed.body.replace(/\s/g, ''), 'base64').toString('utf8');
     assert.equal(decoded, mail.text);
     assert.match(decoded, /Not interested\? Reply "no thanks"/);
@@ -269,6 +274,7 @@ describe('send held follow-up as a new email', { concurrency: false }, () => {
     assert.equal(next.inReplyTo, '<new-1@example.com>');
     assert.deepEqual(next.references, ['<new-1@example.com>']);
     assert.equal(next.from.address, OAUTH);
+    assert.equal(next.subject, 'Re: ideas for sample heating');
     assert.equal(next.threadId === 'thr-old-happy', false);
     assert.match(next.text, /Last note from me\./);
     const after = await rowOf(row.id);
@@ -320,6 +326,272 @@ describe('send held follow-up as a new email', { concurrency: false }, () => {
       gmail._setApiForTests(null);
       useTransport();
     }
+  });
+
+  it('drops a leading Re: and the next follow-up replies to that subject', async () => {
+    assert.equal(send.subjectForNewEmail('  Re: RE: re: ideas for sample heating  '), 'ideas for sample heating');
+    assert.equal(send.subjectForNewEmail('Re:Re: ideas'), 'ideas');
+    assert.equal(send.subjectForNewEmail('Reply by Friday'), 'Reply by Friday');
+    assert.equal(send.subjectForNewEmail('Real heating'), 'Real heating');
+    const row = await held('strip-re', {
+      subject: '  Re: RE: re: ideas for sample heating  ',
+      followup2_due_at: new Date(Date.now() + 30 * 86400000),
+    });
+    const res = await postProposal(row.id, 'send-as-new', {});
+    assert.equal(res.status, 200, res.text);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].subject, 'ideas for sample heating');
+    assert.equal(/^re\s*:/i.test(sent[0].subject), false);
+    const raw = await rawMime(sent[0]);
+    const parsed = parseMime(raw);
+    assert.equal(headerValues(parsed, 'subject')[0], 'ideas for sample heating');
+    const stored = await pool.query('SELECT subject FROM proposals WHERE id = $1', [row.id]);
+    assert.equal(stored.rows[0].subject, 'ideas for sample heating');
+
+    await deferSentFollowups();
+    await pool.query(
+      `UPDATE proposals SET followup2_due_at = NOW() - INTERVAL '1 hour' WHERE id = $1`,
+      [row.id]
+    );
+    sent.length = 0;
+    const swept = await send.sendDueFollowups();
+    assert.equal(swept.sent, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].subject, 'Re: ideas for sample heating');
+    assert.equal(sent[0].threadId, 'thr-new-1');
+    assert.equal(sent[0].inReplyTo, '<new-1@example.com>');
+    assert.deepEqual(sent[0].references, ['<new-1@example.com>']);
+    assert.equal(sent[0].subject.includes('Re: Re:'), false);
+
+    const blank = await held('blank-re', { subject: '  Re: RE:  ' });
+    const before = await rowOf(blank.id);
+    const refused = await postProposal(blank.id, 'send-as-new', {});
+    assert.equal(refused.status, 409, refused.text);
+    assert.equal(refused.json.error, send.SEND_AS_NEW_NO_SUBJECT);
+    assert.deepEqual(await rowOf(blank.id), before);
+    assert.equal(sent.length, 1);
+  });
+
+  it('a normal follow-up subject is unchanged', async () => {
+    await deferSentFollowups();
+    const plain = await lead('fu-plain');
+    const prefixed = await lead('fu-prefixed');
+    await pool.query(
+      `INSERT INTO proposals (
+         prospect_id, version, status, slug, to_email, to_name, subject, body, followup1,
+         sent_at, followup1_due_at, message_id, thread_id, sender_email
+       ) VALUES
+         ($1, 1, 'sent', $3, 'test+fu-plain@example.com', 'Dana', 'ideas for sample heating', 'Hello.',
+          'A normal follow-up.', NOW() - INTERVAL '4 days', NOW() - INTERVAL '1 hour',
+          '<plain-fu@example.com>', 'thr-plain-fu', $5),
+         ($2, 1, 'sent', $4, 'test+fu-prefixed@example.com', 'Dana', 'Re: already a reply', 'Hello.',
+          'A normal follow-up.', NOW() - INTERVAL '4 days', NOW() - INTERVAL '1 hour',
+          '<prefixed-fu@example.com>', 'thr-prefixed-fu', $5)`,
+      [plain.id, prefixed.id, `fu-plain-${n}`, `fu-prefixed-${n}`, OAUTH]
+    );
+    sent.length = 0;
+    const result = await send.sendDueFollowups();
+    assert.equal(result.sent, 2);
+    assert.equal(sent.length, 2);
+    const byThread = Object.fromEntries(sent.map((mail) => [mail.threadId, mail]));
+    assert.equal(byThread['thr-plain-fu'].subject, 'Re: ideas for sample heating');
+    assert.equal(byThread['thr-plain-fu'].inReplyTo, '<plain-fu@example.com>');
+    assert.equal(byThread['thr-prefixed-fu'].subject, 'Re: already a reply');
+    assert.equal(byThread['thr-prefixed-fu'].inReplyTo, '<prefixed-fu@example.com>');
+  });
+
+  function holdTransport() {
+    let release = () => {};
+    const hold = new Promise((resolve) => { release = resolve; });
+    let entered = () => {};
+    const inside = new Promise((resolve) => { entered = resolve; });
+    let calls = 0;
+    send._setTransport({
+      async sendMail(mail) {
+        calls += 1;
+        sent.push(mail);
+        if (calls === 1) {
+          entered();
+          await hold;
+        }
+        return { messageId: `<hold-${calls}@example.com>`, threadId: `thr-hold-${calls}`, id: `gm-hold-${calls}` };
+      },
+    });
+    return { inside, release: () => release(), calls: () => calls };
+  }
+
+  it('does not send follow-up 2 on the next sweep when it was already due', async () => {
+    await deferSentFollowups();
+    const gap = send.followupStepGapDays();
+    assert.equal(gap, cfg.FOLLOWUP_DAYS[1] - cfg.FOLLOWUP_DAYS[0]);
+    const past = await held('fu2-past', {
+      followup2_due_at: new Date(Date.now() - 2 * 86400000),
+    });
+    const farWhen = new Date(Date.now() + 40 * 86400000);
+    const far = await held('fu2-far', { followup2_due_at: farWhen });
+    const pastRes = await postProposal(past.id, 'send-as-new', {});
+    assert.equal(pastRes.status, 200, pastRes.text);
+    const farRes = await postProposal(far.id, 'send-as-new', {});
+    assert.equal(farRes.status, 200, farRes.text);
+    const bumped = await pool.query(
+      `SELECT followup2_due_at >= NOW() + make_interval(days => $2::int) - INTERVAL '5 seconds'
+          AND followup2_due_at <= NOW() + make_interval(days => $2::int) + INTERVAL '5 seconds' AS on_gap
+         FROM proposals WHERE id = $1`,
+      [past.id, gap]
+    );
+    assert.equal(bumped.rows[0].on_gap, true);
+    const kept = await pool.query('SELECT followup2_due_at FROM proposals WHERE id = $1', [far.id]);
+    assert.ok(Math.abs(new Date(kept.rows[0].followup2_due_at).getTime() - farWhen.getTime()) < 5000);
+    sent.length = 0;
+    const swept = await send.sendDueFollowups();
+    assert.equal(swept.sent, 0);
+    assert.equal(sent.length, 0);
+    const still = await pool.query(
+      'SELECT followup1_sent_at, followup2_sent_at FROM proposals WHERE id = $1',
+      [past.id]
+    );
+    assert.ok(still.rows[0].followup1_sent_at);
+    assert.equal(still.rows[0].followup2_sent_at, null);
+  });
+
+  it('refuses while the inbox is not caught up or the sender halt is active', async () => {
+    const inboxRow = await held('inbox-hold');
+    const before = await rowOf(inboxRow.id);
+    await send.followupsAfterInbox({ caught_up: false });
+    const heldRes = await postProposal(inboxRow.id, 'send-as-new', {});
+    assert.equal(heldRes.status, 409, heldRes.text);
+    assert.equal(heldRes.json.error, send.INBOX_HOLD_TEXT);
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await rowOf(inboxRow.id), before);
+
+    send._resetFollowupHoldForTests();
+    const halted = await held('sender-halt');
+    const haltBefore = await rowOf(halted.id);
+    await pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ('followups.halted', $1::jsonb)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [JSON.stringify({
+        event: 'followups.halted',
+        error_class: 'auth',
+        provider: 'gmail',
+        cause: 'oauth_expired',
+        first_seen: new Date().toISOString(),
+        halted_ticks: 1,
+      })]
+    );
+    const haltRes = await postProposal(halted.id, 'send-as-new', {});
+    assert.equal(haltRes.status, 409, haltRes.text);
+    assert.equal(haltRes.json.error, send.HALT_REASON.oauth_expired);
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await rowOf(halted.id), haltBefore);
+  });
+
+  it('mark-sent and restore cannot clear an in-flight send, and the sweep does not send again', async () => {
+    await deferSentFollowups();
+    const row = await held('inflight-mark', {
+      followup2: 'Last note from me.',
+      followup2_due_at: new Date(Date.now() - 2 * 86400000),
+      message_id: null,
+      thread_id: null,
+    });
+    const gate = holdTransport();
+    const firstP = postProposal(row.id, 'send-as-new', {});
+    try {
+      await Promise.race([
+        gate.inside,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('send did not start')), 8000)),
+      ]);
+      const marked = await postProposal(row.id, 'mark-sent', {});
+      assert.equal(marked.status, 409, marked.text);
+      assert.equal(marked.json.error, 'Already sending.');
+      const restored = await postProposal(row.id, 'restore', {});
+      assert.equal(restored.status, 409, restored.text);
+      assert.equal(restored.json.error, 'Already sending.');
+      const mid = await rowOf(row.id);
+      assert.equal(mid.status, 'manual_review');
+      assert.equal(mid.stop_reason, send.STALE_MAILBOX_REASON);
+      assert.ok(mid.send_attempt_key);
+      assert.equal(mid.followup1_sent_at, null);
+      gate.release();
+      const first = await firstP;
+      assert.equal(first.status, 200, first.text);
+      assert.equal(gate.calls(), 1);
+      sent.length = 0;
+      const swept = await send.sendDueFollowups();
+      assert.equal(swept.sent, 0);
+      assert.equal(sent.length, 0);
+      const after = await rowOf(row.id);
+      assert.equal(after.status, 'sent');
+      assert.ok(after.followup1_sent_at);
+      assert.equal(after.followup2_sent_at, null);
+      assert.equal(after.send_attempt_key, null);
+    } finally {
+      gate.release();
+      await firstP.catch(() => {});
+    }
+  });
+
+  it('stop and replied during send-as-new win, and the sweep does not send the follow-up', async () => {
+    await deferSentFollowups();
+    const stoppedRow = await held('inflight-stop', {
+      followup2: 'Last note from me.',
+      followup2_due_at: new Date(Date.now() - 2 * 86400000),
+    });
+    const stopGate = holdTransport();
+    const stopP = postProposal(stoppedRow.id, 'send-as-new', {});
+    try {
+      await Promise.race([
+        stopGate.inside,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('send did not start')), 8000)),
+      ]);
+      const stopped = await postProposal(stoppedRow.id, 'stop', { reason: 'Stopped by Kelby' });
+      assert.equal(stopped.status, 200, stopped.text);
+      assert.equal(stopped.json.status, 'stopped');
+      stopGate.release();
+      const stopDone = await stopP;
+      assert.equal(stopDone.status, 409, stopDone.text);
+      const afterStop = await rowOf(stoppedRow.id);
+      assert.equal(afterStop.status, 'stopped');
+      assert.equal(afterStop.stop_reason, 'Stopped by Kelby');
+      assert.equal(afterStop.followup1_sent_at, null);
+    } finally {
+      stopGate.release();
+      await stopP.catch(() => {});
+    }
+
+    const repliedRow = await held('inflight-replied', {
+      followup2: 'Last note from me.',
+      followup2_due_at: new Date(Date.now() - 2 * 86400000),
+    });
+    const replyGate = holdTransport();
+    const replyP = postProposal(repliedRow.id, 'send-as-new', {});
+    try {
+      await Promise.race([
+        replyGate.inside,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('send did not start')), 8000)),
+      ]);
+      const replied = await postProposal(repliedRow.id, 'replied', { note: 'Talked on the phone' });
+      assert.equal(replied.status, 200, replied.text);
+      assert.equal(replied.json.status, 'replied');
+      replyGate.release();
+      const replyDone = await replyP;
+      assert.equal(replyDone.status, 409, replyDone.text);
+      const afterReply = await rowOf(repliedRow.id);
+      assert.equal(afterReply.status, 'replied');
+      assert.equal(afterReply.followup1_sent_at, null);
+    } finally {
+      replyGate.release();
+      await replyP.catch(() => {});
+    }
+
+    sent.length = 0;
+    const swept = await send.sendDueFollowups();
+    assert.equal(swept.sent, 0);
+    assert.equal(sent.length, 0);
+    const stopStill = await rowOf(stoppedRow.id);
+    const replyStill = await rowOf(repliedRow.id);
+    assert.equal(stopStill.status, 'stopped');
+    assert.equal(replyStill.status, 'replied');
   });
 
   it('refuses any other status or hold reason and sends nothing', async () => {

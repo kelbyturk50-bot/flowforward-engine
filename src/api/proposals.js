@@ -475,6 +475,13 @@ router.post('/:id/mark-sent', async (req, res) => {
       return;
     }
     const staleHold = p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON;
+    // A send-as-new is in flight. Clearing the claim here lets that send
+    // finish and the sweep mail the same follow-up again.
+    if (staleHold && p.send_attempt_key) {
+      await db.query('ROLLBACK');
+      res.status(409).json({ error: 'Already sending.' });
+      return;
+    }
     if (p.status !== 'draft' && !staleHold) {
       await db.query('ROLLBACK');
       res.status(409).json({ error: `Cannot mark as sent — this proposal is ${p.status}.` });
@@ -541,7 +548,7 @@ router.post('/:id/mark-sent', async (req, res) => {
 
 // POST /api/proposals/:id/send-as-new
 // Sends one follow-up that is held because the mailbox changed, as a new
-// email (no thread). The request body is ignored. The sender cron does not call this.
+// email (no thread, no Re: subject). The request body is ignored. The sender cron does not call this.
 // 200: the proposal row (status sent, sender_email, message_id, thread_id,
 //      the follow-up sent timestamp, stop_reason null) plus onepager_url.
 // 400 Bad request. | No sending address. Connect Gmail in Settings. |
@@ -667,6 +674,11 @@ router.post('/:id/restore', async (req, res) => {
           return;
         }
         if (p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON) {
+          if (p.send_attempt_key) {
+            await db.query('ROLLBACK');
+            res.status(409).json({ error: 'Already sending.' });
+            return;
+          }
           const current = await getSenderAddress();
           if (!sameSenderAddress(p.sender_email, current)) {
             await db.query('ROLLBACK');

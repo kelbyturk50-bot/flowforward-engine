@@ -312,7 +312,7 @@ async function sendReadiness() {
   if (!(await getSenderAddress())) problems.push('No sending address. Connect Gmail in Settings.');
   problems.halt = haltView(await loadHalt());
   if (consecutiveHolds >= HOLD_ALERT_AFTER_TICKS) {
-    problems.push('Follow-ups are on hold: the inbox check is not caught up.');
+    problems.push(INBOX_HOLD_TEXT);
   }
   return problems;
 }
@@ -327,6 +327,18 @@ const STALE_MAILBOX_REASON = 'Needs manual review: this follow-up was started fr
 const SEND_AS_NEW_INELIGIBLE = 'Only a follow-up held because the mailbox changed can be sent as a new email.';
 const SEND_AS_NEW_WINDOW = 'Outside the send window. Try again on a weekday during sending hours.';
 const SEND_AS_NEW_EMPTY = 'This held follow-up has no message to send.';
+const SEND_AS_NEW_NO_SUBJECT = 'This held follow-up has no subject.';
+// The sentence sendReadiness already shows once the inbox hold has lasted.
+const INBOX_HOLD_TEXT = 'Follow-ups are on hold: the inbox check is not caught up.';
+// Same sentences the CRM shows for followups.halted. Keyed by halt.cause.
+const HALT_REASON = {
+  oauth_expired: 'Follow-ups are paused: Gmail access expired. Reconnect Gmail in Settings.',
+  token_missing: 'Follow-ups are paused: Gmail isn\'t connected. Connect Gmail in Settings.',
+  insufficient_permissions: 'Follow-ups are paused: Gmail is missing send permission. Reconnect Gmail in Settings and allow sending.',
+  smtp_auth: 'Follow-ups are paused: the mail server rejected the Gmail login. Update the Gmail address and app password in Railway (GMAIL_USER and GMAIL_APP_PASSWORD).',
+  sender: 'Follow-ups are paused: the mail server rejected the sender address. Fix the sending address in Railway (GMAIL_USER, and SENDER_NAME for the display name). It has to match the Gmail account you send from.',
+  other: 'Follow-ups are paused: mail needs attention before anything else goes out. Open Settings.',
+};
 const RESEND_CONFIRM = 'Confirm before sending again';
 // F-009. Seeded off. Env can force it off and cannot force it on.
 const REPLY_WARNING_FLAG = 'FF_APPROVE_REPLY_WARNING';
@@ -1569,20 +1581,34 @@ async function assertSendAsNewReady(p) {
   if (!toAddress) throw httpError('Add a valid "To" email before sending.', 400);
   const which = heldFollowupWhich(p);
   if (!which) throw httpError(SEND_AS_NEW_EMPTY, 409);
+  // A new email. Strip every leading Re: (any case, repeated, with the
+  // whitespace around it). Do not add one. A normal follow-up still does.
+  const subject = subjectForNewEmail(p.subject);
+  if (!subject) throw httpError(SEND_AS_NEW_NO_SUBJECT, 409);
+  const heldBack = await explicitSendHoldError();
+  if (heldBack) throw httpError(heldBack, 409);
   const gate = await recheckLead(p.prospect_id);
   const block = leadBlocksSend(gate);
   if (block) throw leadBlockError(p, gate, block);
-  return { fromAddress, toAddress, which };
+  return { fromAddress, toAddress, which, subject };
 }
 
-// A new message. No Gmail threadId, no In-Reply-To, no References. The body
-// is the held follow-up (renderMessage), one text/plain part, base64, with
-// the standard footer. Same shape as a follow-up except the thread fields.
-function unthreadedFollowupMail(p, which, fromAddress, toAddress) {
+// Leading "Re:" only, any case, repeated, with whitespace around the marker.
+// "Real heating" and "Reply by Friday" are not reply markers.
+function subjectForNewEmail(subject) {
+  let text = String(subject == null ? '' : subject).trim();
+  while (/^re\s*:/i.test(text)) text = text.replace(/^re\s*:/i, '').trim();
+  return text;
+}
+
+// A new message. No Gmail threadId, no In-Reply-To, no References, and no
+// "Re:" subject. The body is the held follow-up (renderMessage), one
+// text/plain part, base64, with the standard footer.
+function unthreadedFollowupMail(p, which, fromAddress, toAddress, subject) {
   return {
     from: { name: SENDER.name, address: fromAddress },
     to: envelopeTo(p.to_name, toAddress),
-    subject: /^re:/i.test(p.subject) ? p.subject : `Re: ${p.subject}`,
+    subject,
     text: renderMessage(p, which),
     textEncoding: OUTREACH_TEXT_ENCODING,
     headers: { 'List-Unsubscribe': listUnsubscribe(fromAddress) },
@@ -1612,6 +1638,8 @@ async function claimSendAsNew(proposalId) {
       if (p.status !== MANUAL_REVIEW_STATUS || p.stop_reason !== STALE_MAILBOX_REASON) {
         throw httpError(SEND_AS_NEW_INELIGIBLE, 409);
       }
+      // Same predicate as the claim UPDATE. The UPDATE is what loses a race.
+      // This read only chooses the 409 text before that update.
       if (p.send_attempt_key) throw httpError('Already sending.', 409);
       const ready = await assertSendAsNewReady(p);
       const key = crypto.randomBytes(16).toString('hex');
@@ -1658,15 +1686,53 @@ async function markSendAsNewUncertain(id, key) {
   return res.rowCount;
 }
 
-async function writeSendAsNewSuccess(p, which, key, fromAddress, info) {
+// The sweep does not send while a scan is running or the last check was not
+// caught up (holdFollowups), or while followups.halted is set. Same texts.
+function inboxFollowupsHeld() {
+  if (checking) return holdFollowups(inboxScanBlocked());
+  if (consecutiveHolds > 0) return holdFollowups({ caught_up: false });
+  return false;
+}
+
+function haltBlockText(halt) {
+  if (!halt) return null;
+  return HALT_REASON[halt.cause] || HALT_REASON.other;
+}
+
+async function explicitSendHoldError() {
+  if (inboxFollowupsHeld()) return INBOX_HOLD_TEXT;
+  return haltBlockText(haltView(await loadHalt()));
+}
+
+// Days between follow-up 1 and follow-up 2. The first send schedules those
+// from cfg.FOLLOWUP_DAYS (day 3 and day 10 by default). The gap is that
+// same pair, not a second copy of the number.
+function followupStepGapDays() {
+  const days = cfg.FOLLOWUP_DAYS;
+  const first = Number(days && days[0]);
+  const second = Number(days && days[1]);
+  if (!Number.isFinite(first) || !Number.isFinite(second)) return 0;
+  return Math.max(0, second - first);
+}
+
+async function writeSendAsNewSuccess(p, which, key, fromAddress, info, subject) {
   const sentColumn = followupSentColumn(which);
+  const bumpNext = which === 'followup1';
   return pool.query(
     `UPDATE proposals
         SET status = 'sent',
             sender_email = $3,
             message_id = $4,
             thread_id = $5,
+            subject = $7,
             ${sentColumn} = NOW(),
+            followup2_due_at = CASE
+              WHEN $8::boolean
+               AND followup2_sent_at IS NULL
+               AND followup2_due_at IS NOT NULL
+              THEN GREATEST(followup2_due_at, NOW() + make_interval(days => $9::int))
+              ELSE followup2_due_at
+            END,
             stop_reason = NULL,
             error = NULL,
             send_attempt_key = NULL,
@@ -1680,7 +1746,32 @@ async function writeSendAsNewSuccess(p, which, key, fromAddress, info) {
         AND status = 'manual_review'
         AND stop_reason = $6
       RETURNING *`,
-    [p.id, key, fromAddress, info.messageId || null, info.threadId || null, STALE_MAILBOX_REASON]);
+    [p.id, key, fromAddress, info.messageId || null, info.threadId || null, STALE_MAILBOX_REASON, subject, bumpNext, followupStepGapDays()]);
+}
+
+// The mail already went out and the success write did not match. Do not leave
+// a sent row whose follow-up the sweep would send again. Do not overwrite a
+// stop or a reply: those statuses are already out of the sweep.
+async function sealUnrecordedSend(id, which) {
+  const sentColumn = followupSentColumn(which);
+  const bumpNext = which === 'followup1';
+  await pool.query(
+    `UPDATE proposals
+        SET ${sentColumn} = NOW(),
+            followup2_due_at = CASE
+              WHEN $2::boolean
+               AND followup2_sent_at IS NULL
+               AND followup2_due_at IS NOT NULL
+              THEN GREATEST(followup2_due_at, NOW() + make_interval(days => $3::int))
+              ELSE followup2_due_at
+            END
+      WHERE id = $1 AND status = 'sent' AND ${sentColumn} IS NULL`,
+    [id, bumpNext, followupStepGapDays()]);
+  await pool.query(
+    `UPDATE proposals
+        SET status = 'stopped', stop_reason = $2, error = $2, send_attempt_key = NULL
+      WHERE id = $1 AND status = 'manual_review'`,
+    [id, MANUAL_REVIEW]);
 }
 
 // Explicit send of one held follow-up as a brand-new email. Not used by
@@ -1689,13 +1780,15 @@ async function writeSendAsNewSuccess(p, which, key, fromAddress, info) {
 // that requires the key to be null.
 async function sendAsNewEmail(proposalId) {
   const claimed = await claimSendAsNew(proposalId);
-  const { row, key, which, fromAddress, toAddress } = claimed;
+  const { row, key, which, fromAddress, toAddress, subject } = claimed;
   let mailed = false;
   try {
+    const heldBack = await explicitSendHoldError();
+    if (heldBack) throw httpError(heldBack, 409);
     if (!inSendWindow()) throw httpError(SEND_AS_NEW_WINDOW, 409);
     if (await sentToday() >= cfg.SEND_DAILY_LIMIT) throw dailyCapError();
     await attachPrototypeUrl(row);
-    const mail = unthreadedFollowupMail(row, which, fromAddress, toAddress);
+    const mail = unthreadedFollowupMail(row, which, fromAddress, toAddress, subject);
     if (beforePrepare) await beforePrepare();
     const prepared = await prepareOutgoing(mail);
     const gate = await recheckLead(row.prospect_id);
@@ -1709,9 +1802,10 @@ async function sendAsNewEmail(proposalId) {
       fault.code = 'POST_SEND_WRITE';
       throw fault;
     }
-    const wrote = await writeSendAsNewSuccess(row, which, key, fromAddress, info || {});
+    const wrote = await writeSendAsNewSuccess(row, which, key, fromAddress, info || {}, subject);
     if (!wrote.rowCount) {
       await markSendAsNewUncertain(row.id, key);
+      await sealUnrecordedSend(row.id, which);
       const settled = httpError(MANUAL_REVIEW, 409);
       settled.sendAsNewSettled = true;
       throw settled;
@@ -1730,6 +1824,7 @@ async function sendAsNewEmail(proposalId) {
     if (mailed || uncertainSend(err)) {
       console.error(`[send] send-as-new for #${row.id} needs manual review: ${err && err.code || 'uncertain'}`);
       await markSendAsNewUncertain(row.id, key);
+      await sealUnrecordedSend(row.id, which);
       throw httpError(MANUAL_REVIEW, 409);
     }
     await releaseSendAsNewClaim(row.id, key);
@@ -2407,7 +2502,8 @@ module.exports = {
   _setRandom, _setAlertHook, _setCredentialCheck, _setSendTxnGate, afterLeadLock,
   backoffDelayMs, backoffDelayMinutes, recheckLead, BACKOFF_CAP_MS,
   FOLLOWUP_BACKOFF_CAP_MS, FOLLOWUP_MAX_AGE_MS, RESEND_CONFIRM, STALE_MAILBOX_REASON,
-  SEND_AS_NEW_INELIGIBLE, SEND_AS_NEW_WINDOW, SEND_AS_NEW_EMPTY,
+  SEND_AS_NEW_INELIGIBLE, SEND_AS_NEW_WINDOW, SEND_AS_NEW_EMPTY, SEND_AS_NEW_NO_SUBJECT, subjectForNewEmail,
+  INBOX_HOLD_TEXT, HALT_REASON, followupStepGapDays,
   HOLD_ALERT_AFTER_TICKS, SCAN_TIMEOUT_MS, _resetFollowupHoldForTests,
   stopLeadSequences, markOptOut, lockLeadForUpdate, _setLeadStop, _setOptOutGate, _setLockGate,
 };
