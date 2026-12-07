@@ -475,6 +475,13 @@ router.post('/:id/mark-sent', async (req, res) => {
       return;
     }
     const staleHold = p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON;
+    // A send-as-new is in flight. Clearing the claim here lets that send
+    // finish and the sweep mail the same follow-up again.
+    if (staleHold && p.send_attempt_key) {
+      await db.query('ROLLBACK');
+      res.status(409).json({ error: 'Already sending.' });
+      return;
+    }
     if (p.status !== 'draft' && !staleHold) {
       await db.query('ROLLBACK');
       res.status(409).json({ error: `Cannot mark as sent — this proposal is ${p.status}.` });
@@ -537,6 +544,27 @@ router.post('/:id/mark-sent', async (req, res) => {
   } catch (err) {
     if (!res.headersSent) fail(res, err);
   }
+});
+
+// POST /api/proposals/:id/send-as-new
+// Sends one follow-up that is held because the mailbox changed, as a new
+// email (no thread, no Re: subject). The request body is ignored. The sender cron does not call this.
+// 200: the proposal row (status sent, sender_email, message_id, thread_id,
+//      the follow-up sent timestamp, stop_reason null) plus onepager_url.
+// 400 Bad request. | No sending address. Connect Gmail in Settings. |
+//     Add a valid "To" email before sending. | the SENDER_ADDRESS sentence.
+// 401 missing or wrong API key (shared /api guard). 404 Not found.
+// 409 wrong status or reason, send window, do-not-contact, lead stage,
+//     pest name, archived lead, empty follow-up, or a send already in flight.
+// 429 daily cap. 502 the email did not send; the hold is unchanged.
+// 409 Needs manual review: the send outcome is uncertain — the transport
+//     accepted, or the success write failed. That row is stopped, not retried.
+router.post('/:id/send-as-new', async (req, res) => {
+  const proposalId = proposalIdOrNull(req.params.id);
+  if (proposalId == null) return res.status(400).json({ error: 'Bad request.' });
+  try {
+    res.json(withUrl(await send.sendAsNewEmail(proposalId)));
+  } catch (err) { fail(res, err); }
 });
 
 // Skip demo columns and token rows that this boot has not created yet.
@@ -646,6 +674,11 @@ router.post('/:id/restore', async (req, res) => {
           return;
         }
         if (p.status === 'manual_review' && p.stop_reason === send.STALE_MAILBOX_REASON) {
+          if (p.send_attempt_key) {
+            await db.query('ROLLBACK');
+            res.status(409).json({ error: 'Already sending.' });
+            return;
+          }
           const current = await getSenderAddress();
           if (!sameSenderAddress(p.sender_email, current)) {
             await db.query('ROLLBACK');
