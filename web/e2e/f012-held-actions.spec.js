@@ -12,7 +12,7 @@ const STALE = 'Needs manual review: this follow-up was started from another mail
 const HELD = 'This follow-up is held because it was started from the old mailbox. It won\'t be sent from the new one. Check the old mailbox for a reply before you act. The CRM can\'t see replies there.';
 const CONFIRM = 'This records the follow-up as sent. It does not send an email. Follow-ups will resume from the current mailbox. An opt-out sent to the old mailbox wouldn\'t be seen.';
 const EMAIL_REFUSAL = 'This follow-up still belongs to the old mailbox\'s email, so it can\'t be marked sent. Nothing was changed.';
-const BLOCKED = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread.';
+const BLOCKED = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread. Send it as a new email, stop the sequence, mark it replied, or reconnect the old mailbox and use Restore.';
 
 const cors = {
   'access-control-allow-origin': 'http://localhost:5173',
@@ -141,6 +141,7 @@ async function openHeld(page) {
   await expect(drawer).toBeVisible();
   await expect(drawer.getByText(HELD)).toBeVisible();
   await expect(drawer.getByRole('button', { name: 'Mark sent' })).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Send as new email' })).toBeVisible();
   await expect(drawer.getByText(/may have gone out/)).toHaveCount(0);
   return drawer;
 }

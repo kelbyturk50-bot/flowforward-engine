@@ -501,6 +501,17 @@ label > .input { color: var(--ink); font-weight: 400; font-size: 1rem; }
   text-align: center;
 }
 .held-followup .confirm { background: var(--paper); max-width: 100%; }
+/* One disabled fill for every held action, including Stop, Mark sent, and Restore. */
+.held-followup .btn.held-off,
+.held-followup .btn.held-off:hover,
+.held-followup .btn.held-off:disabled,
+.held-followup .btn.held-off:disabled:hover {
+  background: var(--paper);
+  color: var(--ink-2);
+  border-color: var(--line);
+  opacity: 1;
+  filter: none;
+}
 .check { flex-direction: row; align-items: center; gap: .5rem; color: var(--ink); }
 .check input { width: 18px; height: 18px; accent-color: var(--juniper); }
 .review-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 1.5rem; align-items: start; }
@@ -1499,6 +1510,16 @@ html body .prototype-root > p.prototype-ribbon[data-prototype-ribbon][role="note
   :root:not([data-theme="light"]) .held-followup .btn-danger {
     color: #E67B5F;
     border-color: #E67B5F;
+  }
+  :root:not([data-theme="light"]) .held-followup .btn.held-off,
+  :root:not([data-theme="light"]) .held-followup .btn.held-off:hover,
+  :root:not([data-theme="light"]) .held-followup .btn.held-off:disabled,
+  :root:not([data-theme="light"]) .held-followup .btn.held-off:disabled:hover {
+    background: var(--paper);
+    color: var(--ink-2);
+    border-color: var(--line);
+    opacity: 1;
+    filter: none;
   }
 }
 

@@ -8,15 +8,17 @@ import userEvent from '@testing-library/user-event';
 import { api } from '../api';
 import { summary } from '../test/fixtures.js';
 import { installApiDefaults } from '../test/defaults.js';
-import { proposalStatusCopy } from '../ui';
+import { Toaster, proposalStatusCopy } from '../ui';
 import ProposalDrawer from './ProposalDrawer';
 import Proposals from './Proposals';
 import {
   HELD_MAILBOX_COPY,
+  ALREADY_SENDING,
   MARK_SENT_BLOCKED_EMAIL,
   MARK_SENT_BLOCKED_THREAD,
   MARK_SENT_CHECKING,
   MARK_SENT_CONFIRM,
+  MARK_SENT_NEXT,
   MARK_SENT_EMAIL,
   MARK_SENT_THREAD,
   MARK_SENT_UNKNOWN,
@@ -28,13 +30,19 @@ import {
   RESTORE_UNAVAILABLE,
   RESTORE_UNKNOWN,
   SAVED_REFRESH,
+  SEND_AS_NEW_CHECKING,
+  SEND_AS_NEW_NO_ADDRESS,
+  SEND_AS_NEW_UNKNOWN,
   STALE_MAILBOX_REASON,
+  UNCERTAIN_OUTCOME,
   canonicalSenderAddress,
   heldRefusalCopy,
   isStaleMailboxHold,
   markSentState,
   restoreState,
   sameSenderAddress,
+  sendAsNewConfirmBody,
+  sendAsNewState,
 } from './held-followup.js';
 import { isPestCompanyName } from './pest-name.js';
 
@@ -134,7 +142,7 @@ describe('held follow-up rules', () => {
     expect(restoreState(noCompany, ready).enabled).toBe(true);
   });
 
-  it('disables Mark sent only when a thread or message still belongs to another mailbox', () => {
+  it('disables Mark sent when a thread or message still belongs to another mailbox', () => {
     const ready = { phase: 'ready', email: 'sender@example.test' };
     const open = { ...foreign, thread_id: null, message_id: null, sender_email: null };
     expect(markSentState(open, { phase: 'loading', email: null })).toEqual({ enabled: true, reason: '' });
@@ -153,8 +161,53 @@ describe('held follow-up rules', () => {
       reason: MARK_SENT_BLOCKED_EMAIL,
     });
     expect(markSentState(sameMailbox, ready)).toEqual({ enabled: true, reason: '' });
+    expect(MARK_SENT_BLOCKED_THREAD).toBe(`Can't mark as sent: this follow-up still belongs to the old mailbox's thread. ${MARK_SENT_NEXT}`);
+    expect(MARK_SENT_BLOCKED_EMAIL).toBe(`Can't mark as sent: this follow-up still belongs to the old mailbox's email. ${MARK_SENT_NEXT}`);
     expect(MARK_SENT_BLOCKED_EMAIL).not.toMatch(/thread/i);
+    expect(MARK_SENT_NEXT).not.toMatch(/thread/i);
     expect(MARK_SENT_EMAIL).not.toMatch(/thread/i);
+    const openArchived = { ...open, archived_at: '2026-11-01T00:00:00.000Z' };
+    expect(markSentState(openArchived, ready)).toEqual({ enabled: false, reason: RESTORE_ARCHIVED });
+    expect(markSentState({ ...open, company: 'Terminix' }, ready)).toEqual({ enabled: false, reason: RESTORE_PEST });
+    expect(markSentState({ ...foreign, archived_at: '2026-11-01T00:00:00.000Z' }, ready).reason).toBe(RESTORE_ARCHIVED);
+  });
+
+  it('enables Send as new email only for a known sending address, and not for the window or cap', () => {
+    const ready = { phase: 'ready', email: 'sender@example.test' };
+    expect(sendAsNewState(foreign, ready)).toEqual({ enabled: true, reason: '' });
+    expect(sendAsNewState(foreign, { phase: 'loading', email: null })).toEqual({
+      enabled: false,
+      reason: SEND_AS_NEW_CHECKING,
+    });
+    expect(sendAsNewState(foreign, { phase: 'error', email: null })).toEqual({
+      enabled: false,
+      reason: SEND_AS_NEW_UNKNOWN,
+    });
+    expect(sendAsNewState(foreign, { phase: 'ready', email: null })).toEqual({
+      enabled: false,
+      reason: SEND_AS_NEW_NO_ADDRESS,
+    });
+    expect(sendAsNewState(foreign, { phase: 'ready', email: '   ' })).toEqual({
+      enabled: false,
+      reason: SEND_AS_NEW_NO_ADDRESS,
+    });
+    expect(sendAsNewState({ ...foreign, archived_at: '2026-11-01T00:00:00.000Z' }, ready)).toEqual({
+      enabled: false,
+      reason: RESTORE_ARCHIVED,
+    });
+    expect(sendAsNewState({ ...foreign, company: 'Terminix' }, ready)).toEqual({
+      enabled: false,
+      reason: RESTORE_PEST,
+    });
+    expect(sendAsNewState({ ...foreign, company: 'Orkin Street Landscaping' }, ready).enabled).toBe(true);
+    expect(sendAsNewConfirmBody('sender@example.test', 'test+held@peak.test')).toBe(
+      'This sends the follow-up now as a new email from sender@example.test to test+held@peak.test. It won\'t be part of the old thread, and the subject won\'t start with Re:. A reply in the old mailbox won\'t show up here, so check there first.',
+    );
+    expect(heldRefusalCopy('send-as-new', ALREADY_SENDING)).toBe(ALREADY_SENDING);
+    expect(heldRefusalCopy('mark-sent', ALREADY_SENDING)).toBe(ALREADY_SENDING);
+    expect(heldRefusalCopy('restore', ALREADY_SENDING)).not.toMatch(/Nothing was changed/);
+    expect(heldRefusalCopy('send-as-new', UNCERTAIN_OUTCOME)).toBe(UNCERTAIN_OUTCOME);
+    expect(heldRefusalCopy('restore', UNCERTAIN_OUTCOME)).not.toMatch(/Nothing was changed/);
   });
 
   it('matches the server company-name gate', () => {
@@ -220,7 +273,10 @@ describe('held follow-up actions', () => {
     expect(screen.queryByText(/may have gone out/)).toBeNull();
     expect(screen.queryByText(STALE_MAILBOX_REASON)).toBeNull();
     expect(screen.getByText('Needs review')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Send as new email' })).toBeNull();
+    const sendNew = screen.getByRole('button', { name: 'Send as new email' });
+    expect(sendNew).toBeEnabled();
+    expect(sendNew).not.toHaveClass('held-off');
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: 'Approve and send' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Write a new version…' })).toBeNull();
     expect(api.proposalSummary).toHaveBeenCalled();
@@ -230,16 +286,19 @@ describe('held follow-up actions', () => {
     expect(api.restoreProposal).not.toHaveBeenCalled();
   });
 
-  it('leaves a stub for send-as-new and no route call', () => {
-    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'HeldFollowupPanel.jsx'), 'utf8');
-    expect(src).toMatch(/function SendAsNewEmailStub/);
-    expect(src).not.toMatch(/export function SendAsNewEmailStub/);
-    expect(src).toMatch(/Issue #156/);
-    expect(src).not.toMatch(/\/send-as-new/);
-    expect(src).not.toMatch(/sendAsNew/);
-    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../styles.css'), 'utf8');
+  it('posts send-as-new from the held panel, with one disabled fill and a 44px target', () => {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(dir, 'HeldFollowupPanel.jsx'), 'utf8');
+    const apiSrc = readFileSync(join(dir, '../api.js'), 'utf8');
+    expect(src).not.toMatch(/SendAsNewEmailStub/);
+    expect(src).toMatch(/Send as new email/);
+    expect(src).toMatch(/sendAsNewProposal\(proposal\.id\)/);
+    expect(apiSrc).toMatch(/sendAsNewProposal:\s*\(id\)\s*=>\s*request\('POST', `\/api\/proposals\/\$\{id\}\/send-as-new`, \{\}\)/);
+    const css = readFileSync(join(dir, '../styles.css'), 'utf8');
     expect(css).toMatch(/\.held-followup \.btn \{[^}]*min-height:\s*44px/);
     expect(css).toMatch(/\.held-actions \{[^}]*flex-wrap:\s*wrap/);
+    expect(css).toMatch(/\.held-followup \.btn\.held-off[\s\S]*background:\s*var\(--paper\)/);
+    expect(css).toMatch(/\.held-actions \{[^}]*flex-direction:\s*column/);
   });
 
   it('shows Restore when the summary mailbox matches, including case', async () => {
@@ -257,6 +316,9 @@ describe('held follow-up actions', () => {
     const first = render(<ProposalDrawer {...props} />);
     expect(await screen.findByText(RESTORE_CHECKING)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
+    expect(screen.getByText(SEND_AS_NEW_CHECKING)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toHaveAttribute('aria-describedby', 'held-send-as-new-reason');
     resolveSummary(summaryWith('sender@example.test'));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Restore' })).toBeEnabled());
     first.unmount();
@@ -265,7 +327,9 @@ describe('held follow-up actions', () => {
     api.proposal.mockResolvedValue(sameMailbox);
     const again = render(<ProposalDrawer {...props} />);
     expect(await screen.findByText(RESTORE_UNKNOWN)).toBeInTheDocument();
+    expect(screen.getByText(SEND_AS_NEW_UNKNOWN)).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: 'Restore' }).at(-1)).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: 'Send as new email' }).at(-1)).toBeDisabled();
     api.proposalSummary.mockResolvedValue(summaryWith('sender@example.test'));
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Restore' }).at(-1)).toBeEnabled());
@@ -282,6 +346,7 @@ describe('held follow-up actions', () => {
     expect(await screen.findByText('Gmail kept failing for 3 days, so we stopped retrying.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Stop sequence' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Mark sent' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Send as new email' })).toBeNull();
     expect(api.proposalSummary).not.toHaveBeenCalled();
     uncertain.unmount();
 
@@ -295,6 +360,7 @@ describe('held follow-up actions', () => {
     expect(await screen.findByText('The send may have gone out. Check Gmail before you retry it.')).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Held follow-up' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Mark replied' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Send as new email' })).toBeNull();
   });
 
   it('uses the held explanation on the Closed list', async () => {
@@ -469,6 +535,10 @@ describe('held follow-up actions', () => {
     ['restore', 'Company name matches pest control — out of scope.', /pest control/],
     ['restore', 'Not found', /no longer there/],
     ['restore', 'Something went wrong.', /Nothing was changed/],
+    ['mark-sent', ALREADY_SENDING, ALREADY_SENDING],
+    ['restore', ALREADY_SENDING, ALREADY_SENDING],
+    ['mark-sent', UNCERTAIN_OUTCOME, /send outcome is uncertain/],
+    ['restore', UNCERTAIN_OUTCOME, /send outcome is uncertain/],
   ];
 
   async function refuse(action, message) {
@@ -507,6 +577,10 @@ describe('held follow-up actions', () => {
     const alert = await refuse(action, message);
     expect(alert).toHaveTextContent(pattern);
     expect(alert).not.toHaveTextContent('may have gone out');
+    if (message === ALREADY_SENDING || message === UNCERTAIN_OUTCOME) {
+      expect(alert).not.toHaveTextContent('Nothing was changed');
+      expect(api.proposal.mock.calls.length).toBeGreaterThan(1);
+    }
     if (action === 'restore') expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
   });
 
@@ -517,7 +591,13 @@ describe('held follow-up actions', () => {
     expect(mark).toHaveAttribute('aria-describedby', 'held-mark-sent-reason');
     const reason = document.getElementById('held-mark-sent-reason');
     expect(reason).toHaveTextContent(MARK_SENT_BLOCKED_THREAD);
+    expect(reason).toHaveTextContent(MARK_SENT_NEXT);
     expect(reason).toBeVisible();
+    expect(mark).toHaveClass('held-off');
+    expect(within(blocked).getByRole('button', { name: 'Restore' })).toHaveClass('held-off');
+    expect(within(blocked).getByRole('button', { name: 'Stop sequence' })).not.toHaveClass('held-off');
+    expect(within(blocked).getByRole('button', { name: 'Send as new email' })).toBeEnabled();
+    expect(within(blocked).getByRole('button', { name: 'Send as new email' })).not.toHaveClass('held-off');
     mark.click();
     expect(api.markSentProposal).not.toHaveBeenCalled();
     expect(screen.queryByRole('alertdialog')).toBeNull();
@@ -679,16 +759,216 @@ describe('held follow-up actions', () => {
     api.proposalSummary.mockResolvedValue(summaryWith('sender@example.test'));
     api.proposal.mockResolvedValue({ ...sameMailbox, archived_at: '2026-11-01T00:00:00.000Z' });
     const archived = render(<ProposalDrawer {...props} />);
-    expect(await screen.findByText(RESTORE_ARCHIVED)).toBeInTheDocument();
+    await screen.findByRole('region', { name: 'Held follow-up' });
+    await waitFor(() => expect(document.getElementById('held-lead-reason')).toHaveTextContent(RESTORE_ARCHIVED));
+    expect(screen.getAllByText(RESTORE_ARCHIVED)).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Restore' })).toHaveAttribute('aria-describedby', 'held-restore-reason');
+    expect(screen.getByRole('button', { name: 'Restore' })).toHaveAttribute('aria-describedby', 'held-lead-reason');
+    expect(screen.getByRole('button', { name: 'Restore' })).toHaveClass('held-off');
+    const archivedMark = screen.getByRole('button', { name: 'Mark sent' });
+    expect(archivedMark).toBeDisabled();
+    expect(archivedMark).toHaveClass('held-off');
+    expect(archivedMark).toHaveAttribute('aria-describedby', 'held-lead-reason');
+    const archivedSend = screen.getByRole('button', { name: 'Send as new email' });
+    expect(archivedSend).toBeDisabled();
+    expect(archivedSend).toHaveClass('held-off');
+    expect(archivedSend).toHaveAttribute('aria-describedby', 'held-lead-reason');
+    archivedSend.click();
+    archivedMark.click();
     expect(api.restoreProposal).not.toHaveBeenCalled();
+    expect(api.markSentProposal).not.toHaveBeenCalled();
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
     archived.unmount();
 
     api.proposal.mockResolvedValue({ ...sameMailbox, company: 'Terminix' });
     render(<ProposalDrawer {...props} />);
-    expect(await screen.findByText(RESTORE_PEST)).toBeInTheDocument();
+    await screen.findByRole('region', { name: 'Held follow-up' });
+    await waitFor(() => expect(document.getElementById('held-lead-reason')).toHaveTextContent(RESTORE_PEST));
+    expect(screen.getAllByText(RESTORE_PEST)).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Restore' })).toHaveClass('held-off');
+    expect(screen.getByRole('button', { name: 'Restore' })).toHaveAttribute('aria-describedby', 'held-lead-reason');
+    expect(screen.getByRole('button', { name: 'Mark sent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Mark sent' })).toHaveClass('held-off');
+    expect(screen.getByRole('button', { name: 'Mark sent' })).toHaveAttribute('aria-describedby', 'held-lead-reason');
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toHaveAttribute('aria-describedby', 'held-lead-reason');
     expect(api.restoreProposal).not.toHaveBeenCalled();
+    expect(api.markSentProposal).not.toHaveBeenCalled();
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+  });
+
+  it('puts Send as new email first among the held actions', async () => {
+    const region = await renderHeld();
+    const labels = within(region).getAllByRole('button').map((button) => button.textContent);
+    expect(labels.slice(0, 5)).toEqual([
+      'Send as new email',
+      'Stop sequence',
+      'Mark replied',
+      'Mark sent',
+      'Restore',
+    ]);
+  });
+
+  it('confirms the current address and recipient, and Cancel or Escape does not send', async () => {
+    const onClose = vi.fn();
+    api.proposal.mockResolvedValue(foreign);
+    render(<ProposalDrawer {...props} onClose={onClose} />);
+    await screen.findByRole('region', { name: 'Held follow-up' });
+    await waitFor(() => expect(screen.queryByText(RESTORE_CHECKING)).toBeNull());
+    await userEvent.click(screen.getByRole('button', { name: 'Send as new email' }));
+    const dialog = screen.getByRole('alertdialog', { name: 'Confirm send as new email' });
+    expect(dialog).toHaveFocus();
+    expect(dialog).toHaveTextContent('Send as a new email?');
+    expect(dialog).toHaveTextContent('from sender@example.test to test+held@peak.test');
+    expect(dialog).toHaveTextContent('won\'t be part of the old thread');
+    expect(dialog).toHaveTextContent('won\'t start with Re:');
+    expect(dialog).toHaveTextContent('check there first');
+    expect(dialog).not.toHaveTextContent('from old@old-mailbox.test');
+    const yes = within(dialog).getByRole('button', { name: 'Send new email' });
+    const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
+    expect(yes).toHaveClass('btn-quiet');
+    expect(cancel).toHaveClass('btn');
+    expect(cancel.className.split(/\s+/)).not.toContain('btn-quiet');
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+    await userEvent.click(cancel);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Send as new email' }));
+    expect(screen.getByRole('alertdialog', { name: 'Confirm send as new email' })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Send as new email' })).toHaveFocus();
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+    expect(api.sendProposal).not.toHaveBeenCalled();
+  });
+
+  it('posts send-as-new once with the proposal id and keeps the lock through the reload', async () => {
+    const bump = vi.fn();
+    const sent = nextRow({
+      status: 'sent',
+      stop_reason: null,
+      error: null,
+      sender_email: 'sender@example.test',
+      message_id: '<new@example.com>',
+      thread_id: 'thr-new',
+    });
+    let releaseReload;
+    let gets = 0;
+    api.proposal.mockImplementation(() => {
+      gets += 1;
+      if (gets === 1) return Promise.resolve(foreign);
+      return new Promise((resolve) => { releaseReload = resolve; });
+    });
+    api.sendAsNewProposal.mockResolvedValue(sent);
+    render(<><Toaster /><ProposalDrawer {...props} bump={bump} /></>);
+    await screen.findByRole('region', { name: 'Held follow-up' });
+    await waitFor(() => expect(screen.queryByText(RESTORE_CHECKING)).toBeNull());
+    await userEvent.click(screen.getByRole('button', { name: 'Send as new email' }));
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Send new email' }));
+    await waitFor(() => expect(gets).toBe(2));
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+    expect(api.sendAsNewProposal).toHaveBeenCalledWith(9);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const sending = screen.getByRole('button', { name: 'Sending…' });
+    expect(sending).toBeDisabled();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.getElementById('proposal-drawer')).toHaveFocus();
+    sending.click();
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.toast')).toHaveTextContent('Sent as a new email.');
+    expect(bump).toHaveBeenCalled();
+    releaseReload(sent);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'TEST: Peak Plumbing', level: 2 })).toHaveFocus());
+    expect(document.activeElement).not.toBe(document.body);
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+    expect(api.sendProposal).not.toHaveBeenCalled();
+    expect(screen.getByText('Out')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Held follow-up' })).toBeNull();
+  });
+
+  it('a double click on Send new email posts once', async () => {
+    let release;
+    api.sendAsNewProposal.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
+    await renderHeld();
+    await userEvent.click(screen.getByRole('button', { name: 'Send as new email' }));
+    const yes = screen.getByRole('button', { name: 'Send new email' });
+    yes.click();
+    yes.click();
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+    expect(api.sendAsNewProposal).toHaveBeenCalledWith(9);
+    const sent = nextRow({ status: 'sent', stop_reason: null, error: null, sender_email: 'sender@example.test' });
+    api.proposal.mockResolvedValue(sent);
+    release(sent);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'TEST: Peak Plumbing', level: 2 })).toHaveFocus());
+    expect(document.activeElement).not.toBe(document.body);
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+  });
+
+  const sendErrors = [
+    [400, 'Bad request.', /refused/],
+    [400, 'No sending address. Connect Gmail in Settings.', /Connect Gmail/],
+    [400, 'Add a valid "To" email before sending.', /valid "To" email/],
+    [400, 'Add SENDER_ADDRESS (a mailing address for the email footer; the law requires one).', /SENDER_ADDRESS/],
+    [404, 'Not found', /no longer there/],
+    [409, 'Only a follow-up held because the mailbox changed can be sent as a new email.', /mailbox changed/],
+    [409, 'Outside the send window. Try again on a weekday during sending hours.', /send window/],
+    [409, 'TEST: Peak Plumbing is marked do-not-contact.', /do-not-contact/],
+    [409, 'Lead moved to responded.', /Lead moved to responded/],
+    [409, 'This lead is archived.', /archived/],
+    [409, 'Company name matches pest control — out of scope.', /pest control/],
+    [409, 'This held follow-up has no message to send.', /no message to send/],
+    [409, 'This held follow-up has no subject.', /no subject/],
+    [409, 'Follow-ups are on hold: the inbox check is not caught up.', /not caught up/],
+    [409, 'Follow-ups are paused: Gmail access expired. Reconnect Gmail in Settings.', /Follow-ups are paused/],
+    [409, ALREADY_SENDING, ALREADY_SENDING],
+    [409, UNCERTAIN_OUTCOME, UNCERTAIN_OUTCOME],
+    [429, 'Daily send limit (20) reached. Try again tomorrow.', /Daily send limit \(20\)/],
+    [502, 'The email didn\'t send. Try again.', /didn't send/],
+    [503, 'Email is not set up. Go to Settings and click Connect Gmail.', /not set up/],
+  ];
+
+  it.each(sendErrors)('send-as-new %s shows %s and focuses it', async (status, message, pattern) => {
+    api.sendAsNewProposal.mockRejectedValue(Object.assign(new Error(message), { status }));
+    await renderHeld();
+    const before = api.proposal.mock.calls.length;
+    await userEvent.click(screen.getByRole('button', { name: 'Send as new email' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Send new email' }));
+    const alert = await screen.findByRole('alert');
+    await waitFor(() => expect(alert).toHaveFocus());
+    expect(document.activeElement).not.toBe(document.body);
+    expect(alert).toHaveAttribute('id', 'held-error');
+    expect(alert).toHaveTextContent(pattern);
+    expect(alert).not.toHaveTextContent('may have gone out');
+    expect(api.sendAsNewProposal).toHaveBeenCalledTimes(1);
+    expect(api.sendAsNewProposal).toHaveBeenCalledWith(9);
+    expect(api.sendProposal).not.toHaveBeenCalled();
+    expect(screen.getByText('Needs review')).toBeInTheDocument();
+    if (message === ALREADY_SENDING || message === UNCERTAIN_OUTCOME) {
+      expect(alert).not.toHaveTextContent('Nothing was changed');
+      await waitFor(() => expect(api.proposal.mock.calls.length).toBeGreaterThan(before));
+    } else {
+      expect(api.proposal.mock.calls.length).toBe(before);
+    }
+  });
+
+  it('disables Send as new email when the summary has no sending address', async () => {
+    api.proposalSummary.mockResolvedValue(summaryWith(null));
+    await renderHeld();
+    const button = screen.getByRole('button', { name: 'Send as new email' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveClass('held-off');
+    expect(button).toHaveAttribute('aria-describedby', 'held-send-as-new-reason');
+    expect(document.getElementById('held-send-as-new-reason')).toHaveTextContent(SEND_AS_NEW_NO_ADDRESS);
+    expect(document.getElementById('held-send-as-new-reason')).toBeVisible();
+    button.click();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(api.sendAsNewProposal).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Stop sequence' })).toBeEnabled();
   });
 });

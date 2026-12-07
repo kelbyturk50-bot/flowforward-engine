@@ -25,9 +25,13 @@ export const MARK_SENT_THREAD = 'This follow-up still belongs to the old mailbox
 
 export const MARK_SENT_EMAIL = 'This follow-up still belongs to the old mailbox\'s email, so it can\'t be marked sent. Nothing was changed.';
 
-export const MARK_SENT_BLOCKED_THREAD = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread.';
+// What to do next, once Send as new email exists (Scout, #159). The first
+// clause stays thread or email, matching the id the row still holds.
+export const MARK_SENT_NEXT = 'Send it as a new email, stop the sequence, mark it replied, or reconnect the old mailbox and use Restore.';
 
-export const MARK_SENT_BLOCKED_EMAIL = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s email.';
+export const MARK_SENT_BLOCKED_THREAD = `Can't mark as sent: this follow-up still belongs to the old mailbox's thread. ${MARK_SENT_NEXT}`;
+
+export const MARK_SENT_BLOCKED_EMAIL = `Can't mark as sent: this follow-up still belongs to the old mailbox's email. ${MARK_SENT_NEXT}`;
 
 export const MARK_SENT_CHECKING = 'Checking the connected mailbox before Mark sent can be used.';
 
@@ -40,6 +44,24 @@ export const RESTORE_PEST = 'Company name matches pest control — out of scope.
 export const RESTORE_REFUSED = 'Restore only works when the mailbox this follow-up was started from is connected again. Nothing was changed.';
 
 export const SAVED_REFRESH = 'Saved, but couldn\'t refresh. Reopen the proposal.';
+
+export const SEND_AS_NEW_CHECKING = 'Checking the sending address before Send as new email can be used.';
+
+export const SEND_AS_NEW_UNKNOWN = 'Couldn\'t check the sending address, so Send as new email stays off.';
+
+export const SEND_AS_NEW_NO_ADDRESS = 'No sending address. Connect Gmail in Settings.';
+
+// The server sentences for an in-flight send-as-new. Shown as-is: appending
+// "Nothing was changed" would be wrong while a send is still going out.
+export const ALREADY_SENDING = 'Already sending.';
+
+export const UNCERTAIN_OUTCOME = 'Needs manual review: the send outcome is uncertain';
+
+export function sendAsNewConfirmBody(address, recipient) {
+  const from = address == null ? '' : String(address);
+  const to = recipient == null ? '' : String(recipient);
+  return `This sends the follow-up now as a new email from ${from} to ${to}. It won't be part of the old thread, and the subject won't start with Re:. A reply in the old mailbox won't show up here, so check there first.`;
+}
 
 // Same comparison as sameSenderAddress in src/proposals/sender.js.
 // canonicalizeRecipient trims edges, then this lowercases. A case-only
@@ -83,11 +105,15 @@ export function restoreState(proposal, sender) {
   return { enabled: false, reason: RESTORE_UNAVAILABLE };
 }
 
-// Same predicate as mark-sent in src/api/proposals.js: a held row with a
-// thread_id or message_id continues only when the stored sender matches the
-// current address. No thread and no message id stays enabled. Unknown mailbox
-// fails closed, the same way Restore does, without claiming a mismatch.
+// Same earlier refusals as Restore. Archived and pest-name leads cannot be
+// marked sent either, so the confirm does not end in that 409.
 export function markSentState(proposal, sender) {
+  const blocked = leadBlocksRestore(proposal);
+  if (blocked) return { enabled: false, reason: blocked };
+  // Same predicate as mark-sent in src/api/proposals.js: a held row with a
+  // thread_id or message_id continues only when the stored sender matches the
+  // current address. No thread and no message id stays enabled. Unknown mailbox
+  // fails closed, the same way Restore does, without claiming a mismatch.
   const linked = !!(proposal && (proposal.thread_id || proposal.message_id));
   if (!linked) return { enabled: true, reason: '' };
   if (!sender || sender.phase === 'loading') return { enabled: false, reason: MARK_SENT_CHECKING };
@@ -97,6 +123,20 @@ export function markSentState(proposal, sender) {
     enabled: false,
     reason: proposal.thread_id ? MARK_SENT_BLOCKED_THREAD : MARK_SENT_BLOCKED_EMAIL,
   };
+}
+
+// The client only disables Send as new email when it already knows the server
+// will refuse: no sending address, an archived lead, or a pest-name company.
+// The send window, daily cap, and inbox hold are the server's answer.
+export function sendAsNewState(proposal, sender) {
+  const blocked = leadBlocksRestore(proposal);
+  if (blocked) return { enabled: false, reason: blocked };
+  if (!sender || sender.phase === 'loading') return { enabled: false, reason: SEND_AS_NEW_CHECKING };
+  if (sender.phase !== 'ready') return { enabled: false, reason: SEND_AS_NEW_UNKNOWN };
+  if (!String(sender.email == null ? '' : sender.email).trim()) {
+    return { enabled: false, reason: SEND_AS_NEW_NO_ADDRESS };
+  }
+  return { enabled: true, reason: '' };
 }
 
 function markSentRefusal(proposal) {
@@ -137,5 +177,7 @@ export function heldRefusalCopy(action, message, proposal) {
   if (text.startsWith('Company name matches pest control')) return text;
   if (text === 'This lead is archived.') return text;
   if (text.startsWith('Cannot mark as sent')) return text;
+  if (text === ALREADY_SENDING) return ALREADY_SENDING;
+  if (text === UNCERTAIN_OUTCOME) return UNCERTAIN_OUTCOME;
   return text;
 }
