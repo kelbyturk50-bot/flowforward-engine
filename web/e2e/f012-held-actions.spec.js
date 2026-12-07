@@ -9,8 +9,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DOCS = path.resolve(HERE, '../../docs/screenshots/f012-held-actions');
 
 const STALE = 'Needs manual review: this follow-up was started from another mailbox';
-const HELD = 'This follow-up is held because it was started from the old mailbox. It will not be sent from the new one.';
-const THREAD = 'This follow-up still has the old mailbox\'s thread, so it can\'t be marked sent. Nothing was changed.';
+const HELD = 'This follow-up is held because it was started from the old mailbox. It won\'t be sent from the new one. Check the old mailbox for a reply before you act. The CRM can\'t see replies there.';
+const CONFIRM = 'This records the follow-up as sent. It does not send an email. Follow-ups will resume from the current mailbox. An opt-out sent to the old mailbox wouldn\'t be seen.';
+const EMAIL_REFUSAL = 'This follow-up still belongs to the old mailbox\'s email, so it can\'t be marked sent. Nothing was changed.';
+const BLOCKED = 'Can\'t mark as sent: this follow-up still belongs to the old mailbox\'s thread.';
 
 const cors = {
   'access-control-allow-origin': 'http://localhost:5173',
@@ -18,7 +20,7 @@ const cors = {
   'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
 };
 
-function held() {
+function held(patch = {}) {
   return {
     id: 9,
     prospect_id: 3,
@@ -53,7 +55,14 @@ function held() {
     review_count: 60,
     prototype: null,
     cost_usd: 0.11,
+    ...patch,
   };
+}
+
+let current = held();
+
+function heldOpen() {
+  return held({ thread_id: null, message_id: null, sender_email: null });
 }
 
 const summary = {
@@ -119,8 +128,8 @@ async function boot(page) {
     if (request.method() === 'POST' && pathname === '/api/proposals/9/mark-sent') {
       return json(route, 409, { error: STALE });
     }
-    if (pathname === '/api/proposals') return json(route, 200, { proposals: [held()] });
-    if (pathname === '/api/proposals/9' && request.method() === 'GET') return json(route, 200, held());
+    if (pathname === '/api/proposals') return json(route, 200, { proposals: [current] });
+    if (pathname === '/api/proposals/9' && request.method() === 'GET') return json(route, 200, current);
     return json(route, 200, {});
   });
 }
@@ -178,25 +187,38 @@ test.describe('F-012 held follow-up actions', () => {
   for (const width of [375, 1280]) {
     test(`after states at ${width}`, async ({ page }) => {
       await page.setViewportSize({ width, height: width === 375 ? 812 : 900 });
+      current = heldOpen();
       await boot(page);
       const drawer = await openHeld(page);
       await expect(drawer.getByRole('button', { name: 'Restore' })).toBeDisabled();
+      await expect(drawer.getByRole('button', { name: 'Mark sent' })).toBeEnabled();
       await show(page, '.held-followup');
       await shoot(page, drawer, `after-default-${width}`);
 
       await drawer.getByRole('button', { name: 'Mark sent' }).click();
       const confirm = drawer.getByRole('alertdialog', { name: 'Confirm mark sent' });
       await expect(confirm).toBeVisible();
-      await expect(confirm).toContainText('Follow-ups will resume from the current mailbox.');
-      await expect(confirm).toContainText('An opt-out sent to the old mailbox wouldn\'t be seen.');
+      await expect(confirm).toContainText(CONFIRM);
+      await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeVisible();
       await show(page, '#held-confirm');
       await shoot(page, drawer, `after-mark-sent-confirm-${width}`);
 
       await confirm.getByRole('button', { name: 'Yes, mark as sent' }).click();
       const alert = drawer.getByRole('alert');
-      await expect(alert).toContainText(THREAD);
+      await expect(alert).toContainText(EMAIL_REFUSAL);
       await show(page, '#held-error');
       await shoot(page, drawer, `after-error-${width}`);
+
+      if (width === 375) {
+        current = held();
+        await page.reload();
+        await page.getByRole('button', { name: /TEST: Peak Plumbing/ }).click();
+        const blocked = page.getByRole('dialog', { name: 'Proposal for TEST: Peak Plumbing' });
+        await expect(blocked.getByText(BLOCKED)).toBeVisible();
+        await expect(blocked.getByRole('button', { name: 'Mark sent' })).toBeDisabled();
+        await show(page, '.held-followup');
+        await shoot(page, blocked, 'after-mark-sent-disabled-375');
+      }
     });
   }
 });

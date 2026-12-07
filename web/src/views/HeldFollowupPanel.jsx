@@ -5,7 +5,9 @@ import {
   HELD_MAILBOX_COPY,
   heldRefusalCopy,
   MARK_SENT_CONFIRM,
+  markSentState,
   restoreState,
+  SAVED_REFRESH,
 } from './held-followup.js';
 
 // No feature flag. This panel renders only for a stale-mailbox hold
@@ -48,6 +50,12 @@ const TRIGGER = {
   'mark-sent': 'held-mark-sent',
 };
 
+const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
+
+function tabbables(root) {
+  return [...root.querySelectorAll(TABBABLE)].filter((el) => el.tabIndex !== -1);
+}
+
 function parkFocus() {
   const drawer = document.getElementById('proposal-drawer');
   if (drawer && typeof drawer.focus === 'function') drawer.focus();
@@ -71,8 +79,9 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
   const [confirm, setConfirm] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
-  const [restoreBlocked, setRestoreBlocked] = useState('');
+  const [restoreHold, setRestoreHold] = useState(null);
   const lock = useRef(false);
+  const cancelRef = useRef(() => {});
 
   useEffect(() => {
     let live = true;
@@ -90,13 +99,44 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
   }, [proposal.id, attempt]);
 
   useEffect(() => {
-    if (!confirm) return;
+    if (!confirm) return undefined;
     const dialog = document.getElementById('held-confirm');
     if (dialog && typeof dialog.focus === 'function') dialog.focus();
+    const onKey = (event) => {
+      const root = document.getElementById('held-confirm');
+      if (!root) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = tabbables(root);
+      if (items.length === 0) {
+        event.preventDefault();
+        root.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const outside = active === root || !root.contains(active);
+      if (event.shiftKey && (outside || active === first)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (outside || active === last)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [confirm]);
 
   const base = restoreState(proposal, sender);
-  const restore = restoreBlocked ? { enabled: false, reason: restoreBlocked } : base;
+  const restore = restoreHold ? { enabled: false, reason: restoreHold.message } : base;
+  const markSent = markSentState(proposal, sender);
   const locked = !!busy || !!confirm;
 
   function openConfirm(kind) {
@@ -116,12 +156,12 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
     if (back) placeFocus(back);
   }
 
-  function onDialogKey(event) {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
-    cancel();
+  function retrySender() {
+    setAttempt((n) => n + 1);
+    setRestoreHold((hold) => (hold && hold.locked ? hold : null));
   }
+
+  cancelRef.current = cancel;
 
   async function commit(action) {
     if (lock.current) return;
@@ -134,22 +174,35 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
       else if (action === 'mark-sent') await api.markSentProposal(proposal.id);
       else if (action === 'restore') await api.restoreProposal(proposal.id);
       else return;
-      toast(SUCCESS[action]);
-      bump();
-      setConfirm(null);
-      setError('');
-      await reload(proposal.id);
-      placeFocus('proposal-drawer-title');
     } catch (err) {
-      const message = heldRefusalCopy(action, err && err.message);
-      if (action === 'restore') setRestoreBlocked(message);
+      const message = heldRefusalCopy(action, err && err.message, proposal);
+      if (action === 'restore') {
+        setRestoreHold({ message, locked: !!(err && err.status === 409) });
+      }
       setConfirm(null);
       setError(message);
       placeFocus('held-error');
+      return;
     } finally {
       lock.current = false;
       setBusy('');
     }
+    toast(SUCCESS[action]);
+    bump();
+    setConfirm(null);
+    setError('');
+    let refreshError = null;
+    try {
+      refreshError = await reload(proposal.id, { quiet: true });
+    } catch (err) {
+      refreshError = err || new Error('refresh failed');
+    }
+    if (refreshError) {
+      setError(SAVED_REFRESH);
+      placeFocus('held-error');
+      return;
+    }
+    placeFocus('proposal-drawer-title');
   }
 
   const dialog = confirm ? CONFIRM[confirm] : null;
@@ -159,6 +212,7 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
       <h3 id="held-followup-title">Held follow-up</h3>
       <p>{HELD_MAILBOX_COPY}</p>
       <p id="held-restore-reason" className={restore.enabled ? 'muted' : undefined}>{restore.reason}</p>
+      {markSent.reason ? <p id="held-mark-sent-reason">{markSent.reason}</p> : null}
       {error && (
         <p id="held-error" className="held-followup-error" role="alert" tabIndex={-1}>{error}</p>
       )}
@@ -169,7 +223,14 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
         <button type="button" id="held-replied" className="btn btn-quiet" disabled={locked} onClick={() => openConfirm('replied')}>
           Mark replied
         </button>
-        <button type="button" id="held-mark-sent" className="btn btn-quiet" disabled={locked} onClick={() => openConfirm('mark-sent')}>
+        <button
+          type="button"
+          id="held-mark-sent"
+          className="btn btn-quiet"
+          disabled={locked || !markSent.enabled}
+          aria-describedby={markSent.reason ? 'held-mark-sent-reason' : undefined}
+          onClick={() => { if (markSent.enabled) openConfirm('mark-sent'); }}
+        >
           Mark sent
         </button>
         <button
@@ -182,8 +243,8 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
         >
           {busy === 'restore' ? 'Restoring…' : 'Restore'}
         </button>
-        {sender.phase === 'error' && (
-          <button type="button" className="btn btn-quiet" onClick={() => setAttempt((n) => n + 1)}>
+        {(sender.phase === 'error' || restoreHold) && (
+          <button type="button" className="btn btn-quiet" onClick={retrySender}>
             Try again
           </button>
         )}
@@ -195,17 +256,17 @@ export default function HeldFollowupPanel({ proposal, reload, bump, placeFocus }
           className="confirm"
           id="held-confirm"
           role="alertdialog"
+          aria-modal="true"
           aria-label={dialog.label}
           tabIndex={-1}
-          onKeyDown={onDialogKey}
         >
           <p><strong>{dialog.title}</strong></p>
           <p>{dialog.body}</p>
           <div className="link-row">
-            <button type="button" className="btn" disabled={!!busy} onClick={() => { void commit(confirm); }}>
+            <button type="button" className="btn btn-quiet" disabled={!!busy} onClick={() => { void commit(confirm); }}>
               {busy === confirm ? dialog.busy : dialog.yes}
             </button>
-            <button type="button" className="btn btn-quiet" disabled={!!busy} onClick={cancel}>Cancel</button>
+            <button type="button" className="btn" disabled={!!busy} onClick={cancel}>Cancel</button>
           </div>
         </div>
       )}

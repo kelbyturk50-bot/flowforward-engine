@@ -1495,6 +1495,11 @@ html body .prototype-root > p.prototype-ribbon[data-prototype-ribbon][role="note
   :root:not([data-theme="light"]) .sample-tag,
   :root:not([data-theme="light"]) .camp-pill-paused,
   :root:not([data-theme="light"]) .directional { color: #F7EBCF; }
+  /* #E2795D on the dark ochre wash is 4.37:1. #E67B5F clears 4.5 on that wash. */
+  :root:not([data-theme="light"]) .held-followup .btn-danger {
+    color: #E67B5F;
+    border-color: #E67B5F;
+  }
 }
 
 @media (max-width: 860px) {

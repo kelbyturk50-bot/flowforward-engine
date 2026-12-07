@@ -43,19 +43,24 @@ export default function ProposalDrawer({ id, onClose, bump, openLead, openPropos
     return undefined;
   }, [focusTick]);
 
-  const load = async (pid = id) => {
+  const load = async (pid = id, opts) => {
     // A send reload can finish after the drawer has moved. Ignore that
     // response so it cannot replace the proposal that is open now.
-    if (pid !== openId.current) return;
+    // quiet: the caller shows its own message. A failed refresh must not
+    // look like the write was refused.
+    const quiet = !!(opts && opts.quiet);
+    if (pid !== openId.current) return null;
     try {
       setError(null);
       const data = await api.proposal(pid);
-      if (pid !== openId.current) return;
+      if (pid !== openId.current) return null;
       setP(data);
       if (data.status === 'draft' && !data.reviewed_at) api.markProposalSeen(pid).then(() => bump()).catch(() => {});
+      return null;
     } catch (e) {
-      if (pid !== openId.current) return;
-      setError(e);
+      if (pid !== openId.current) return null;
+      if (!quiet) setError(e);
+      return e || new Error('refresh failed');
     }
   };
   useEffect(() => { setP(null); if (id) load(id); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
